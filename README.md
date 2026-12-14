@@ -66,12 +66,15 @@ hints do with `--program @`.
 
 | Type   | Matches                                                                     |
 | ------ | --------------------------------------------------------------------------- |
-| `url`  | `http`, `https`, `ftp`, `ssh`, `git`, `file`... URLs, in any case           |
+| `url`  | `http`, `https`, `ftp`, `ssh`, `git`, `file`... URLs, in any case, and ones with no scheme as browsers' address bars show them: `github.com/a/b`, `www.example.org`, `example.com` |
 | `path` | anything with a `/` in it, or a name with an extension: `src/main.rs`, `~/.zshrc`, `Cargo.lock` |
 
 Quotes and brackets around a match are not part of it, nor is the punctuation
 that ends a sentence: `(see src/main.rs).` is `src/main.rs`. A `)` ends a URL
 only if it has no `(` to close, so `en.wikipedia.org/wiki/Foo_(bar)` is whole.
+A URL with no scheme needs a `/` after its host, a `www.`, or a common ending
+(`.com`, `.org`, `.net`, `.io`, `.dev`, `.edu`, `.gov`), so `README.md` is not
+one; Ctrl+O opens it as `https://`.
 A path with a space in it is two matches, and `path` also takes what only
 looks like one, such as `and/or`.
 

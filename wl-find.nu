@@ -24,8 +24,12 @@
 #
 # url: a scheme and "://", then characters up to a space or a quote; it ends on
 # a character that is not punctuation, or on a ")" that closes a "(" inside it,
-# as in en.wikipedia.org/wiki/Foo_(bar).
-const HINT_URL = r#'\v\c<%(https?|ftps?|sftp|ssh|git|file|gemini|gopher|irc|ircs|kitty)://%([^[:space:]<>"'`()]|\([^[:space:]<>"'`()]*\))*%([^[:space:]<>"'`().,;:!?\]}]|\([^[:space:]<>"'`()]*\))'#
+# as in en.wikipedia.org/wiki/Foo_(bar). Browsers hide the scheme in their
+# address bar (Firefox shows github.com/a/b), so a host with no scheme is one
+# too, when it has a "/" after it, starts with www., or ends in a common
+# top-level domain (example.com), and not after an "@", a "/" or a ".", as in
+# me@example.com: README.md and foo.tar.gz are not URLs.
+const HINT_URL = r#'\v\c%(<%(https?|ftps?|sftp|ssh|git|file|gemini|gopher|irc|ircs|kitty)://%([^[:space:]<>"'`()]|\([^[:space:]<>"'`()]*\))*%([^[:space:]<>"'`().,;:!?\]}]|\([^[:space:]<>"'`()]*\))|%(^|[^-[:alnum:]_@/.:~])@<=%(www\.%([[:alnum:]][-[:alnum:]]*\.)+[[:alpha:]]{2,}>|%([[:alnum:]][-[:alnum:]]*\.)+[[:alpha:]]{2,}>%(:[0-9]+)?/@=|%([[:alnum:]][-[:alnum:]]*\.)+%(com|org|net|io|dev|edu|gov)>)%(%([^[:space:]<>"'`()]|\([^[:space:]<>"'`()]*\))*%([^[:space:]<>"'`().,;:!?\]}]|\([^[:space:]<>"'`()]*\)))?)'#
 # path: from the start of a word, or after a quote, a bracket or "=", either
 # something with a "/" in it (src/main.rs, ~/.zshrc, /etc/), or a name with an
 # extension (Cargo.lock). It does not end on punctuation, nor on a "/".
@@ -178,9 +182,14 @@ def "main read" [
 # What Ctrl+O opens: the xdg-open of the session, as the one that comes with
 # xdg-utils would bring ~200 MiB with it. It runs in the background, as it
 # may wait for what it opens. A path from the home directory, as a shell
-# prints it (~/notes.md), is opened as the file it names.
+# prints it (~/notes.md), is opened as the file it names, and a URL with no
+# scheme (github.com/a/b, as a browser's address bar shows it) as https.
 def open-text [text: string] {
-    let target = if $text == "~" or ($text | str starts-with "~/") { $text | path expand } else { $text }
+    let target = if $text == "~" or ($text | str starts-with "~/") {
+        $text | path expand
+    } else if ($text =~ '(?i)^(www\.|([a-z0-9][-a-z0-9]*\.)+([a-z]{2,}(:[0-9]+)?/|(com|org|net|io|dev|edu|gov)(:[0-9]+)?$))') and not ($text | path exists) {
+        $"https://($text)"
+    } else { $text }
     ^bash -c 'xdg-open "$1" > /dev/null 2>&1 &' wl-find $target
 }
 
