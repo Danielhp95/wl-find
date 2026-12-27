@@ -14,7 +14,10 @@ Shift+Tab the one before, and Enter then clicks that one alone.
 Ctrl+Enter does the same with a right click, Ctrl+Y copies the text of the
 match to the clipboard instead of clicking it (with hints, the one you pick),
 and Ctrl+O opens it with `xdg-open`: a URL in your browser, a file in the app
-for its type. A path from your home, as `~/notes.md`, opens the file it names.
+for its type.
+
+Ctrl+T finds every URL on the screen, and Ctrl+T again every file path. What
+you type then picks among them: see [URLs and paths](#urls-and-paths).
 
 Ctrl+R reads the screen again, and keeps what you typed: for when it changed
 after the bar came up, as a page that was still loading.
@@ -57,48 +60,60 @@ screen is read: one match is clicked, several get hints. If there is no match,
 the bar stays open and says so. Typing in the bar before that takes the Enter
 back, and the pattern is yours to edit.
 
-`wl-find --type TYPE` (`-t`) does the same with a preset, as kitty's
-`kitten hints --type` has. It is like `--query`, so use one or the other.
-
 Add `--copy` (`-y`) to have Ctrl+Y pressed instead of Enter: the match, or the
 one you pick of several by its hint, is copied rather than clicked, as kitty's
 hints do with `--program @`.
-
-| Type   | Matches                                                                     |
-| ------ | --------------------------------------------------------------------------- |
-| `url`  | `http`, `https`, `ftp`, `ssh`, `git`, `file`... URLs, in any case, and ones with no scheme as browsers' address bars show them: `github.com/a/b`, `www.example.org`, `example.com` |
-| `path` | anything with a `/` in it, or a name with an extension: `src/main.rs`, `~/.zshrc`, `Cargo.lock` |
-
-Quotes and brackets around a match are not part of it, nor is the punctuation
-that ends a sentence: `(see src/main.rs).` is `src/main.rs`. A `)` ends a URL
-only if it has no `(` to close, so `en.wikipedia.org/wiki/Foo_(bar)` is whole.
-A URL with no scheme needs a `/` after its host, a `www.`, or a common ending
-(`.com`, `.org`, `.net`, `.io`, `.dev`, `.edu`, `.gov`), so `README.md` is not
-one; Ctrl+O opens it as `https://`.
-A path with a space in it is two matches, and `path` also takes what only
-looks like one, such as `and/or`.
-
-The presets are plain patterns, at the top of `wl-find.nu`, if you want to
-adapt one: they start with `\v\c` (very magic, ignore case).
-
-```lua
--- Hyprland, hyprland.lua
-hl.bind("SUPER + U", hl.dsp.exec_cmd("wl-find --type url"))
-hl.bind("SUPER + P", hl.dsp.exec_cmd("wl-find --type path"))
-```
-
-```lua
--- ...to copy, not to click
-hl.bind("SUPER + SHIFT + U", hl.dsp.exec_cmd("wl-find --type url --copy"))
-```
 
 ```sh
 wl-find -q 'TODO|FIXME'   # your own, to click
 wl-find -q 'TODO|FIXME' -y   # ...or to copy
 ```
 
-`node test/presets.js` checks the presets against Neovim, line by line (it
-needs nvim too).
+## URLs and paths
+
+Ctrl+T in the bar finds all the URLs on the screen, Ctrl+T again all the file
+paths, and a third Ctrl+T any text again. What you type picks among them: `nix`
+leaves the URLs with `nix` in them. `wl-find --type TYPE` (`-t`) starts with
+either and, like `--query`, presses Enter for you, as kitty's
+`kitten hints --type` does.
+
+| Type   | Matches                                                                     |
+| ------ | --------------------------------------------------------------------------- |
+| `url`  | `http`, `https`, `ftp`, `ssh`, `git`, `file`... URLs, in any case; ones with no scheme, as browsers' address bars show them: `github.com/a/b`, `www.example.org`, `example.com`; and your own servers: `localhost:5173`, `192.168.1.20:8080` |
+| `path` | anything with a `/` in it, or a name with an extension: `src/main.rs`, `~/.zshrc`, `Cargo.lock` |
+
+Quotes and brackets around a match are not part of it, nor is the punctuation
+that ends a sentence, nor the frame of a table: `(see src/main.rs).` is
+`src/main.rs`. A `)` ends a URL only if it has no `(` to close, so
+`en.wikipedia.org/wiki/Foo_(bar)` is whole. A URL with no scheme needs a `/`
+after its host, a `www.`, or a common ending (`.com`, `.org`, `.net`, `.io`,
+`.dev`, `.ai` and a few more), so `README.md` is not one. A path with a space in
+it is two matches, and `path` also takes what only looks like one, such as
+`and/or`.
+
+Ctrl+O opens all of a URL or a path, though you typed only a part of it. A URL
+with no scheme is opened as `https://`, or as `http://` if it is your own
+server.
+
+A path is looked up on the disk before it is copied or opened, as the disk
+knows its letters better than any reading of them: `src/Maln.rs` is copied as
+`src/main.rs`, if that is there and it can be no other. A relative path is
+looked for where the programs in your terminals run, the terminal you last
+typed in first. One that is not found is taken as it was read.
+
+The types are plain patterns, at the top of `find.js`, if you want to adapt one.
+
+```lua
+-- Hyprland, hyprland.lua
+hl.bind("SUPER + U", hl.dsp.exec_cmd("wl-find --type url"))
+hl.bind("SUPER + P", hl.dsp.exec_cmd("wl-find --type path"))
+-- ...to copy, not to click
+hl.bind("SUPER + SHIFT + U", hl.dsp.exec_cmd("wl-find --type url --copy"))
+```
+
+`node test/presets.js` checks the patterns against Neovim, line by line (it
+needs nvim too), `test/find.js` what the bar finds with them, and
+`test/actions.js` what is copied and opened.
 
 `test/ocr-bench.js` measures how well the screen is read: it renders three
 made-up screens in headless Chromium, at scale 1 and 2, has `wl-find read`
@@ -177,8 +192,9 @@ It prints the text a line of the screen to a line, as the bar searches it, or
 with `--json` the words and their boxes, as the bar gets them.
 
 The bar is a [Quickshell](https://quickshell.org) config that stays loaded
-between finds. It is opened through a socket, so it is up about 0.1 s after the
-key press.
+between finds, and is opened through a socket. It takes what you type at once,
+and shows itself once the screen is captured, a little over 0.1 s after the key
+press, so that it hides none of the text.
 
 ## Try it
 

@@ -177,6 +177,7 @@ let
   bar = runCommandLocal "wl-find-bar-qml" { } ''
     mkdir $out
     cp ${qml} $out/wl-find.qml
+    cp ${./find.js} $out/find.js
     cp ${./vim-regex.js} $out/vim-regex.js
   '';
 

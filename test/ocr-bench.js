@@ -26,9 +26,10 @@ const browser = ["chromium", "chromium-browser", "google-chrome-stable"]
     .find(b => spawnSync("sh", ["-c", `command -v ${b}`]).status === 0);
 if (!browser) throw new Error("no chromium on PATH");
 
-const source = fs.readFileSync(path.join(__dirname, "..", "vim-regex.js"), "utf8");
-const { compile } = new Function(source.replace(".pragma library", "") + "; return { compile };")();
-const url = fs.readFileSync(path.join(__dirname, "..", "wl-find.nu"), "utf8").match(/^const HINT_URL = r#'(.*)'#$/m)[1];
+// (QML's own .pragma and .import are none of node's.)
+const source = name => fs.readFileSync(path.join(__dirname, "..", name), "utf8").replace(/^\.(pragma|import) .*$/gm, "");
+const { compile } = new Function(source("vim-regex.js") + "; return { compile };")();
+const { url } = new Function(source("find.js") + "; return TYPES;")();
 
 const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const page = (style, body) => `<!doctype html><html><head><meta charset="utf-8"><style>

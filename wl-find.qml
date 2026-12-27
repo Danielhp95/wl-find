@@ -1,18 +1,19 @@
 // wl-find's find bar. It stays loaded, and wl-find.nu opens it with a line
-// down a socket, so the bar is up as soon as it is called. Once an output
-// is captured it dims as wl-kbptr's hints do, and each match of the typed
-// pattern, a Neovim regular expression under \v (vim-regex.js), is cut out
-// of the dim and outlined. Enter leaves the matches for wl-find.nu to click,
-// or, where there are no hints to pick one of several with, waits for a
-// query with one match; Tab and Shift+Tab pick one of several here, and
-// Enter then leaves that one alone. Ctrl+Enter does the same with a right
-// click, Ctrl+Y has the text of the match copied instead, and Ctrl+O has it
-// opened. Esc, a click anywhere, or Enter on an empty bar leave none. Ctrl+R
-// has the screen read again, the pattern kept. wl-find --query or --type
-// types a pattern in, and Enter is pressed for you once the screen is read,
-// unless you edit it first. Ctrl+H shows and hides a cheat sheet of the
-// patterns. wl-find --all-outputs searches every output, with the bar on
-// the focused one.
+// down a socket, so it takes the keys as soon as it is called. It shows once
+// the screen is captured, over a dim as wl-kbptr's hints have, and each match
+// of the typed pattern, a Neovim regular expression under \v (find.js,
+// vim-regex.js), is cut out of the dim and outlined. Enter leaves the matches
+// for wl-find.nu to click, or, where there are no hints to pick one of several
+// with, waits for a query with one match; Tab and Shift+Tab pick one of
+// several here, and Enter then leaves that one alone. Ctrl+Enter does the same
+// with a right click, Ctrl+Y has the text of the match copied instead, and
+// Ctrl+O has it opened. Esc, a click anywhere, or Enter on an empty bar leave
+// none. Ctrl+T has it find all the URLs, then all the paths, then any text
+// again, and a pattern then says which of them. Ctrl+R has the screen read
+// again, the pattern kept. wl-find --query or --type types a pattern in, or
+// sets the type, and Enter is pressed for you once the screen is read, unless
+// you change it first. Ctrl+H shows and hides a cheat sheet of the patterns.
+// wl-find --all-outputs searches every output, with the bar on the focused one.
 // The @…@ colours, font and tools come from package.nix.
 import QtQuick
 import QtQuick.Layouts
@@ -20,7 +21,7 @@ import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
-import "vim-regex.js" as VimRegex
+import "find.js" as Find
 
 ShellRoot {
     id: root
@@ -59,8 +60,11 @@ ShellRoot {
     // Enter copies too.
     property string action: "click"
     property bool copyAlways: false
-    // The find came with a pattern: Enter is pressed once the screen is read,
-    // until the pattern is edited.
+    // The type of text to find, "url" or "path", or "" for any.
+    property string type: ""
+    readonly property bool blank: input.text.trim() === "" && type === ""
+    // The find came with a pattern or a type: Enter is pressed once the screen
+    // is read, until either is changed.
     property bool autoSubmit: false
     // Whether wl-find.nu can show hints to pick one of several matches.
     property bool hints: true
@@ -69,22 +73,30 @@ ShellRoot {
     property bool narrow: false
     // Ctrl+H. It stays as it was left from one find to the next.
     property bool cheatsheetWanted: false
-    // The pattern's boxes, or bad if it is no pattern, as "(foo" is on the
-    // way to "(foo)".
-    readonly property var found: find(input.text, lines)
+    // The boxes found, or bad if what is typed is no pattern, as "(foo" is on
+    // the way to "(foo)".
+    readonly property var found: Find.find(input.text, type, lines, reads.map(r => r.output))
     readonly property var matches: found.boxes
     // The match Tab picked, kept by what it is: more lines may come before
     // it, and the boxes are new each time the pattern is searched for.
     property var currentBox: null
     readonly property int current: matches.findIndex(b => same(b, currentBox))
     // Where the bar sits on its output, in the output's logical pixels, as
-    // the compositor centres it. It is up before the screen is captured, so
-    // its own words may be read with the rest; overBar() drops them.
-    readonly property rect barRect: bar.screen
-        ? Qt.rect((bar.screen.width - bar.implicitWidth) / 2,
-            bar.screen.height - bar.margins.bottom - bar.implicitHeight,
-            bar.implicitWidth, bar.implicitHeight)
-        : Qt.rect(0, 0, 0, 0)
+    // the compositor centres it: near the bottom, or just above the match
+    // picked, or the only one, if it would cover that.
+    readonly property rect barRect: barAt(bar.margins.bottom)
+
+    function barAt(margin) {
+        return bar.screen
+            ? Qt.rect((bar.screen.width - bar.implicitWidth) / 2, bar.screen.height - margin - bar.implicitHeight,
+                bar.implicitWidth, bar.implicitHeight)
+            : Qt.rect(0, 0, 0, 0);
+    }
+
+    function barMargin() {
+        const b = current >= 0 ? matches[current] : !reading && matches.length === 1 ? matches[0] : null;
+        return b && b.output === screenName && overlap(b, barAt(72)) ? bar.screen.height - b.y + 12 : 72;
+    }
 
     // As barRect: the compositor centres it on the right.
     readonly property rect cheatsheetRect: cheatsheet.screen
@@ -93,72 +105,13 @@ ShellRoot {
             cheatsheet.implicitWidth, cheatsheet.implicitHeight)
         : Qt.rect(0, 0, 0, 0)
 
-    function overBar(b) {
-        return b.x < barRect.x + barRect.width && b.x + b.w > barRect.x
-            && b.y < barRect.y + barRect.height && b.y + b.h > barRect.y;
-    }
-
-    // Text as find() compares it: compatibility forms folded (the "ﬁ" the
-    // recogniser reads off a ligature is "fi"), and curly quotes, primes and
-    // long dashes made the plain ones a keyboard types.
-    function fold(text) {
-        return text.normalize("NFKC")
-            .replace(/[\u2018\u2019\u201a\u201b\u2032]/g, "'")
-            .replace(/[\u201c\u201d\u201e\u201f\u2033]/g, '"')
-            .replace(/[\u2010-\u2015\u2212]/g, "-");
-    }
-
-    // Where the pattern matches, one box per match. Each line is searched as
-    // its words joined by a space, so a match may span them. A box covers
-    // only the matched letters, sized by their share of the folded word.
-    // Case goes as in Neovim with 'ignorecase' and 'smartcase'. The boxes go
-    // in the order Tab takes them: output by output, as in `reads`, and on
-    // each as it is read, a row at a time.
-    function find(query, lines) {
-        if (query.trim() === "") return { boxes: [], bad: false };
-        const boxes = [];
-        try {
-            const pattern = VimRegex.compile(fold(query));
-            for (const line of lines) {
-                const words = line.words.map(w => ({ text: fold(w.text), x: w.x, y: w.y, w: w.w, h: w.h }));
-                const text = words.map(w => w.text).join(" ");
-                for (let at = 0, match; (match = pattern.search(text, at)) !== null; ) {
-                    if (match.end > match.start) boxes.push(box(line.output, words, match, text));
-                    at = Math.max(match.end, at + 1);
-                }
-            }
-        } catch (e) {
-            return { boxes: [], bad: true };
-        }
-        const rank = b => reads.findIndex(r => r.output === b.output);
-        // On one row when their middles are less than half a line apart.
-        boxes.sort((a, b) => rank(a) - rank(b)
-            || (Math.abs(a.y + a.h / 2 - b.y - b.h / 2) < Math.min(a.h, b.h) / 2 ? a.x - b.x : a.y - b.y));
-        return { boxes: boxes, bad: false };
+    function overlap(b, rect) {
+        return b.x < rect.x + rect.width && b.x + b.w > rect.x
+            && b.y < rect.y + rect.height && b.y + b.h > rect.y;
     }
 
     function same(a, b) {
         return !!a && !!b && a.output === b.output && a.x === b.x && a.y === b.y && a.text === b.text;
-    }
-
-    // The box of a match in a line's words, given as offsets into them joined
-    // (`text`), with the text matched, as find() compares it, and the output
-    // the line is on.
-    function box(output, words, match, text) {
-        let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
-        let wordStart = 0;
-        for (const w of words) {
-            const from = Math.max(match.start - wordStart, 0);
-            const to = Math.min(match.end - wordStart, w.text.length);
-            if (to > from) {
-                x = Math.min(x, w.x + w.w * from / w.text.length);
-                right = Math.max(right, w.x + w.w * to / w.text.length);
-                y = Math.min(y, w.y);
-                bottom = Math.max(bottom, w.y + w.h);
-            }
-            wordStart += w.text.length + 1;
-        }
-        return { output: output, x: x, y: y, w: right - x, h: bottom - y, text: text.slice(match.start, match.end) };
     }
 
     // `act` is the action to take on the match. One picked with Tab is taken
@@ -169,30 +122,37 @@ ShellRoot {
     function submit(act) {
         if (copyAlways && (act === "click" || act === "right")) act = "copy";
         action = act;
-        if (input.text.trim() === "") {
+        const boxes = Find.chosen(current >= 0 ? [matches[current]] : matches, act, lines);
+        if (blank) {
             close([]);
-        } else if (current >= 0) {
-            close([matches[current]]);
-        } else if (reading) {
+        } else if (current < 0 && reading) {
             submitted = true;
-        } else if (matches.length === 1) {
-            close(matches);
-        } else if (matches.length > 1 && (hints || act === "copy" || act === "open")
-            && matches.every(b => b.output === matches[0].output)) {
-            close(matches);
-        } else if (matches.length > 1) {
+        } else if (boxes.length === 1 || (boxes.length > 1 && (hints || act === "copy" || act === "open")
+            && boxes.every(b => b.output === boxes[0].output))) {
+            close(boxes);
+        } else if (boxes.length > 1) {
             narrow = true;
         }
     }
+
+    // What is to be found was changed: the match picked is gone, and so is an
+    // Enter that was coming for what wl-find was started with.
+    function edited() {
+        narrow = false;
+        currentBox = null;
+        if (autoSubmit) autoSubmit = submitted = false;
+    }
+
+    onTypeChanged: edited()
 
     // Tab and Shift+Tab: the next match, or the one before, round and round.
     // Picking one takes back an Enter that waited for the reading.
     function step(by) {
         const n = matches.length;
-        if (n === 0) return;
         autoSubmit = false;
         submitted = false;
         narrow = false;
+        if (n === 0) return;
         currentBox = matches[current < 0 ? (by > 0 ? 0 : n - 1) : (current + by + n) % n];
     }
 
@@ -202,15 +162,17 @@ ShellRoot {
 
     // Hides the bar and leaves the boxes in resultPath, where wl-find.nu waits
     // for them: renamed into place a moment later, once the windows are off
-    // the screen it may click.
+    // the screen it may click. (In pieces, as a thousand matches are more than
+    // one argument can hold.)
     function close(boxes) {
         active = false;
         stopReading();
         reads = [];
+        const answer = JSON.stringify({ boxes: boxes, action: action }, ["boxes", "action", "output", "x", "y", "w", "h", "text", "kind"]);
         Quickshell.execDetached([
-            "@sh@", "-c", '@coreutils@/sleep 0.03 && printf %s "$1" > "$2.part" && @coreutils@/mv "$2.part" "$2"',
-            "sh", JSON.stringify({ boxes: boxes, action: action }), resultPath
-        ]);
+            "@sh@", "-c", '@coreutils@/sleep 0.03; f=$1; shift; printf %s "$@" > "$f.part" && @coreutils@/mv "$f.part" "$f"',
+            "sh", resultPath
+        ].concat(answer.match(/[^]{1,30000}/gu)));
     }
 
     // Ctrl+R: the screen read again, the pattern kept. The dims are cleared,
@@ -245,11 +207,7 @@ ShellRoot {
     // output is captured.
     function take(read, data) {
         if (!isRead(read)) return;
-        const home = read.output === screenName;
-        const batch = JSON.parse(data)
-            .map(words => home ? words.filter(w => !overBar(w)) : words)
-            .filter(words => words.length > 0)
-            .map(words => ({ output: read.output, words: words }));
+        const batch = JSON.parse(data).map(words => Find.lineOf(read.output, words));
         if (batch.length > 0) lines = lines.concat(batch);
         if (!captured.includes(read.output)) captured = captured.concat([read.output]);
         if (!shown.includes(read.output)) shown = shown.concat([read.output]);
@@ -272,9 +230,9 @@ ShellRoot {
     // A find, as wl-find.nu's message has it: on output `screen`, with or
     // without `hints`, reading the outputs of `reads` down their pipes; the
     // boxes chosen go to `result`, and Ctrl+R makes `reread`. `query` is
-    // typed in already, and submitted once the screen is read. With `copy`,
-    // the text of the match is copied rather than clicked. One still open is
-    // closed with none.
+    // typed in already, and `type` set, and what they find submitted once the
+    // screen is read. With `copy`, the text of the match is copied rather than
+    // clicked. One still open is closed with none.
     function open(message) {
         if (active) close([]);
         reads = [];
@@ -291,9 +249,10 @@ ShellRoot {
         resultPath = message.result;
         rereadPath = message.reread;
         screenName = message.screen;
+        type = message.type;
         input.text = message.query;
-        // After the text: typing it in is not an edit.
-        autoSubmit = message.query.trim() !== "";
+        // After those: setting them is not an edit.
+        autoSubmit = !blank;
         submitted = autoSubmit;
         const output = screenNamed(message.screen);
         cheatsheet.screen = output;
@@ -428,20 +387,21 @@ ShellRoot {
             MouseArea {
                 anchors.fill: parent
                 onClicked: mouse => {
-                    if (!(dim.home && root.overBar({ x: mouse.x, y: mouse.y, w: 0, h: 0 }))) root.close([]);
+                    if (!(dim.home && root.overlap({ x: mouse.x, y: mouse.y, w: 0, h: 0 }, root.barRect))) root.close([]);
                 }
             }
         }
     }
 
-    // The bar, up before the screen is captured (barRect). Its window comes
-    // and goes with each find: left mapped behind opaque windows between finds,
-    // it would get no frame callbacks, and Qt would never commit the next raise.
+    // The bar. Its window is up at once, for the keys, and clear until the
+    // screen is captured, to be read under it too. It comes and goes with each
+    // find: left mapped behind opaque windows between finds, it would get no
+    // frame callbacks, and Qt would never commit the next raise.
     PanelWindow {
         id: bar
         visible: root.active
         anchors.bottom: true
-        margins.bottom: 72
+        margins.bottom: root.barMargin()
         implicitWidth: 560
         implicitHeight: 52
         exclusionMode: ExclusionMode.Ignore
@@ -453,6 +413,7 @@ ShellRoot {
         Rectangle {
             id: barBox
             anchors.fill: parent
+            opacity: root.captured.concat(root.finished).includes(root.screenName) ? 1 : 0
             radius: 14
             color: "@bg@"
             border.width: 1
@@ -465,7 +426,7 @@ ShellRoot {
                 spacing: 12
 
                 Text {
-                    text: "/"
+                    text: root.type || "/"
                     color: "@accent@"
                     font.family: "@font@"
                     font.pixelSize: 20
@@ -498,6 +459,8 @@ ShellRoot {
                                 root.submit("open");
                             } else if (ctrl && event.key === Qt.Key_R) {
                                 root.reread();
+                            } else if (ctrl && event.key === Qt.Key_T) {
+                                root.type = { "": "url", url: "path", path: "" }[root.type];
                             } else if (event.key === Qt.Key_Tab && !(event.modifiers & Qt.ShiftModifier)) {
                                 // Not the move to the next item that takes focus.
                                 root.step(1);
@@ -511,16 +474,7 @@ ShellRoot {
                         Keys.onEscapePressed: root.close([])
                         Keys.onReturnPressed: event => root.submit(event.modifiers & Qt.ControlModifier ? "right" : "click")
                         Keys.onEnterPressed: event => root.submit(event.modifiers & Qt.ControlModifier ? "right" : "click")
-                        onTextChanged: {
-                            root.narrow = false;
-                            root.currentBox = null;
-                            // Editing a pattern given on the command line is
-                            // taking it back from the Enter that was coming.
-                            if (root.autoSubmit) {
-                                root.autoSubmit = false;
-                                root.submitted = false;
-                            }
-                        }
+                        onTextChanged: root.edited()
                     }
 
                     Text {
@@ -535,7 +489,7 @@ ShellRoot {
                 Text {
                     // Matches found while the rest is still read end in "…".
                     text: {
-                        if (input.text.trim() === "") return "<c-h> for help";
+                        if (root.blank) return "<c-h> for help";
                         const n = root.matches.length;
                         if (root.narrow) return `${n} matches: Tab or type more`;
                         if (root.found.bad) return "bad pattern";
@@ -544,7 +498,7 @@ ShellRoot {
                         if (root.reading) return n === 0 ? "reading…" : `${count}…`;
                         return count;
                     }
-                    color: root.narrow || root.found.bad || (!root.reading && input.text.trim() !== "" && root.matches.length === 0) ? "@error@" : "@fgDim@"
+                    color: root.narrow || root.found.bad || (!root.reading && !root.blank && root.matches.length === 0) ? "@error@" : "@fgDim@"
                     font.family: "@font@"
                     font.pixelSize: 16
                     textFormat: Text.PlainText
@@ -630,6 +584,7 @@ ShellRoot {
                             ["Ctrl+Y", "copy the match"],
                             ["Ctrl+O", "open the match"],
                             ["Tab Shift+Tab", "pick the next, the last"],
+                            ["Ctrl+T", "find URLs, paths, any"],
                             ["Ctrl+R", "read the screen again"]
                         ] }
                     ]

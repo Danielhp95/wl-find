@@ -1,6 +1,6 @@
 # Ctrl+F for the whole screen: type what to find, then click it. The find bar
-# (wl-find.qml, $WL_FIND_QML, kept loaded) comes up at once, dims the focused
-# output once it is captured, and outlines each match as it is typed;
+# (wl-find.qml, $WL_FIND_QML, kept loaded) takes the keys at once, dims the
+# focused output once it is captured, and outlines each match as it is typed;
 # wl-find-ocr (ocr/) reads the screen meanwhile. On Enter a lone match is
 # clicked at once; several get wl-kbptr's hints, where the compositor has the
 # virtual pointer they click with (not COSMIC: there the bar waits for a query
@@ -8,32 +8,15 @@
 # one alone. Ctrl+Enter makes that a right click, Ctrl+Y copies the text of the
 # match instead, through wl-copy, and Ctrl+O opens it with xdg-open, with the
 # same hints to pick one of several (they need no pointer to click with, so
-# COSMIC has them too). Ctrl+R has the screen read again, the query kept.
-# --all-outputs searches every output, the bar on the focused one.
-# wl-find-helper finds the outputs and clicks, the same way on any compositor.
-# The query is a Neovim regular expression under \v (vim-regex.js). --query
-# opens the bar with one already typed, and --type with a preset, as kitty's
-# `kitten hints --type` has: all the URLs, or all the file paths, on screen.
-# The bar then presses Enter for you once the screen is read; --copy makes
-# that Ctrl+Y. `wl-find read IMAGE` prints the text it reads off a screenshot.
-
-# The presets of --type, as bar queries. Each is a single line, so that
-# test/presets.js can read it from here, and holds the same as kitty's hint of
-# its name: a match is a run of non-space characters, with the punctuation
-# around it left out ("(see src/main.rs)." is src/main.rs).
-#
-# url: a scheme and "://", then characters up to a space or a quote; it ends on
-# a character that is not punctuation, or on a ")" that closes a "(" inside it,
-# as in en.wikipedia.org/wiki/Foo_(bar). Browsers hide the scheme in their
-# address bar (Firefox shows github.com/a/b), so a host with no scheme is one
-# too, when it has a "/" after it, starts with www., or ends in a common
-# top-level domain (example.com), and not after an "@", a "/" or a ".", as in
-# me@example.com: README.md and foo.tar.gz are not URLs.
-const HINT_URL = r#'\v\c%(<%(https?|ftps?|sftp|ssh|git|file|gemini|gopher|irc|ircs|kitty)://%([^[:space:]<>"'`()]|\([^[:space:]<>"'`()]*\))*%([^[:space:]<>"'`().,;:!?\]}]|\([^[:space:]<>"'`()]*\))|%(^|[^-[:alnum:]_@/.:~])@<=%(www\.%([[:alnum:]][-[:alnum:]]*\.)+[[:alpha:]]{2,}>|%([[:alnum:]][-[:alnum:]]*\.)+[[:alpha:]]{2,}>%(:[0-9]+)?/@=|%([[:alnum:]][-[:alnum:]]*\.)+%(com|org|net|io|dev|edu|gov)>)%(%([^[:space:]<>"'`()]|\([^[:space:]<>"'`()]*\))*%([^[:space:]<>"'`().,;:!?\]}]|\([^[:space:]<>"'`()]*\)))?)'#
-# path: from the start of a word, or after a quote, a bracket or "=", either
-# something with a "/" in it (src/main.rs, ~/.zshrc, /etc/), or a name with an
-# extension (Cargo.lock). It does not end on punctuation, nor on a "/".
-const HINT_PATH = r#'\v\c%(^|[[:space:]"'`(<{=[])@<=%([^[:space:]"'`<>(){}|,;*=[\]]*/[^[:space:]"'`<>(){}|,;*=[\]]*[^[:space:]"'`<>(){}|,;*=[\]./:!?]|[^[:space:]"'`<>(){}|,;*=[\]]*\.[[:alpha:]][[:alnum:]]*)'#
+# COSMIC has them too). Ctrl+T finds all the URLs, or all the file paths, on
+# screen, and what is typed then says which of them (find.js). Ctrl+R has the
+# screen read again, the query kept. --all-outputs searches every output, the
+# bar on the focused one. wl-find-helper finds the outputs and clicks, the same
+# way on any compositor. The query is a Neovim regular expression under \v
+# (vim-regex.js). --query opens the bar with one already typed, and --type with
+# Ctrl+T pressed. The bar then presses Enter for you once the screen is read;
+# --copy makes that Ctrl+Y. `wl-find read IMAGE` prints the text it reads off a
+# screenshot.
 
 # open-bar's attempts, 20 ms each, for wl-find-bar.service to answer.
 const ANSWER_WAIT = 25
@@ -44,19 +27,13 @@ def main [
     --output: string # the output to search, by name; by default the focused one
     --all-outputs (-a) # search every output, with the bar on the focused one (or --output's)
     --query (-q): string # a pattern to find at once, as if typed and Enter pressed (edit it first to take that back)
-    --type (-t): string # --query with a preset pattern: url or path (not both)
+    --type (-t): string # find all the text of a type at once, url or path (with --query, those that it matches)
     --copy (-y) # copy the text of the match to the clipboard instead of clicking it, as Ctrl+Y does
 ] {
-    let presets = { url: $HINT_URL, path: $HINT_PATH }
-    if $query != null and $type != null {
-        print -e "wl-find: use --query or --type, not both"
+    if $type not-in [null url path] {
+        print -e $"wl-find: no such --type: ($type); there are url and path"
         exit 1
     }
-    if $type != null and $type not-in $presets {
-        print -e $"wl-find: no such --type: ($type); there are ($presets | columns | str join ', ')"
-        exit 1
-    }
-    let pattern = if $type != null { $presets | get $type } else { $query | default "" }
     let output = ^wl-find-helper output ...([$output] | compact) | from json
     # The bar's output first: it is read first, and the others after it.
     let outputs = if $all_outputs {
@@ -78,7 +55,8 @@ def main [
         reads: ($reads | select output lines)
         result: $result
         reread: $reread
-        query: $pattern
+        query: ($query | default "")
+        type: ($type | default "")
         copy: $copy
     }
     if $bar == null {
@@ -116,7 +94,7 @@ def main [
     if $answer.action in [copy open] {
         let picked = if ($boxes | length) == 1 { $boxes.0 } else { pick-box $boxes }
         if $picked == null { return }
-        if $answer.action == copy { copy-text $picked.text } else { open-text $picked.text }
+        if $answer.action == copy { copy-match $picked } else { open-match $picked }
     } else {
         let button = if $answer.action == right { "right" } else { "left" }
         if ($boxes | length) == 1 {
@@ -179,25 +157,52 @@ def "main read" [
     if $json { $lines | each { to json --raw } | str join "\n" } else { $lines | each { get text | str join " " } | str join "\n" }
 }
 
-# What Ctrl+O opens: the xdg-open of the session, as the one that comes with
-# xdg-utils would bring ~200 MiB with it. It runs in the background, as it
-# may wait for what it opens. A path from the home directory, as a shell
-# prints it (~/notes.md), is opened as the file it names, and a URL with no
-# scheme (github.com/a/b, as a browser's address bar shows it) as https.
-def open-text [text: string] {
-    let target = if $text == "~" or ($text | str starts-with "~/") {
-        $text | path expand
-    } else if ($text =~ '(?i)^(www\.|([a-z0-9][-a-z0-9]*\.)+([a-z]{2,}(:[0-9]+)?/|(com|org|net|io|dev|edu|gov)(:[0-9]+)?$))') and not ($text | path exists) {
-        $"https://($text)"
-    } else { $text }
-    ^bash -c 'xdg-open "$1" > /dev/null 2>&1 &' wl-find $target
+# The file that a path read off the screen names, { path, text }, the text being
+# the path as the disk has it; or null if there is none, or more than one that it
+# may be. The disk knows its letters better than any reading of them: it is
+# looked for in any case, with the letters that look alike for one another, and
+# with as many underscores as there are. A ":12:5" after it is a place in it.
+def file-of [text: string] {
+    let read = $text | parse --regex '^(?<root>[~.]?/)?(?<name>.*?)(?<place>(:\d+)*)$' | first
+    let alike = "(?i)" + ($read.name | str replace --all --regex '[^-\w./]' '?' | str replace --all --regex '(?i)[1il]' '[1il]'
+        | str replace --all --regex '(?i)[0o]' '[0o]' | str replace --all --regex '_+' '<_:1,>')
+    let from = match $read.root { "/" => ["/"], "~/" => [$"($env.HOME)/"], _ => (working-dirs) }
+    let files = $from | each {|dir|
+        try { cd $dir; glob $alike } catch { [] }
+        | each {|file| { path: $file, text: $"($read.root)($file | str replace $dir '')($read.place)" } }
+    } | flatten
+    let files = $files | where text == $text | default --empty $files
+    if ($files | get text | uniq | length) == 1 { $files.0 }
+}
+
+# Where a path may start that is relative to where the program that shows it
+# runs: the directory of each program in a terminal, that of the terminal typed
+# in last first, and the home. (88 is what kind of device a terminal is, and the
+# time is when it was last read from.)
+def working-dirs [] {
+    ^stat -L -c '%t %X %n' /proc/[0-9]*/fd/0 | complete | get stdout | lines | where $it starts-with "88 " | sort --reverse
+    | each { split row " " | last | str replace "fd/0" "cwd" | path expand } | append $env.HOME | uniq | each { $"($in)/" }
 }
 
 # What the clipboard is given. wl-copy serves it from a process of its own that
 # outlives this one, so its output goes to /dev/null, or whatever waits for
 # this script would wait for it too.
-def copy-text [text: string] {
-    $text | ^wl-copy --type text/plain out+err> /dev/null
+def copy-match [match: record] {
+    let file = if $match.kind == path { file-of $match.text }
+    $file.text? | default $match.text | ^wl-copy --type text/plain out+err> /dev/null
+}
+
+# What Ctrl+O opens: the xdg-open of the session, as the one that comes with
+# xdg-utils would bring ~200 MiB with it. It runs in the background, as it
+# may wait for what it opens. A URL with no scheme (github.com/a/b, as a
+# browser's address bar shows it) is opened as https, or as http where it is a
+# server of your own.
+def open-match [match: record] {
+    let file = if $match.kind == path { file-of $match.text }
+    let target = if $file != null { $file.path } else if $match.kind == url and $match.text !~ '^[a-zA-Z]+://' {
+        $"(if $match.text =~ '^(localhost|[\d.]+)[:/]' { 'http' } else { 'https' })://($match.text)"
+    } else { $match.text }
+    ^bash -c 'xdg-open "$1" > /dev/null 2>&1 &' wl-find $target
 }
 
 # The boxes as wl-kbptr takes its targets, WxH+X+Y, top to bottom: the lines

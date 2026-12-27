@@ -1,4 +1,4 @@
-// Holds the --type presets of wl-find.nu to what a line of the screen should give,
+// Holds the --type presets of find.js to what a line of the screen should give,
 // and to Neovim: every match of each pattern in each line has to be the one
 // listed here, in vim-regex.js and in nvim's matchstrlist() alike.
 //
@@ -8,16 +8,10 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const source = fs.readFileSync(path.join(__dirname, "..", "vim-regex.js"), "utf8");
-const { compile } = new Function(source.replace(".pragma library", "") + "; return { compile };")();
-
-// The presets, as wl-find.nu has them: `const HINT_URL = r#'…'#`, a line each.
-const presets = {};
-for (const [, name, pattern] of fs.readFileSync(path.join(__dirname, "..", "wl-find.nu"), "utf8")
-    .matchAll(/^const HINT_([A-Z]+) = r#'(.*)'#$/gm))
-    presets[name.toLowerCase()] = pattern;
-for (const name of ["url", "path"])
-    if (!presets[name]) throw new Error(`no HINT_${name.toUpperCase()} in wl-find.nu`);
+// (QML's own .pragma and .import are none of node's.)
+const source = name => fs.readFileSync(path.join(__dirname, "..", name), "utf8").replace(/^\.(pragma|import) .*$/gm, "");
+const { compile } = new Function(source("vim-regex.js") + "; return { compile };")();
+const presets = new Function(source("find.js") + "; return TYPES;")();
 
 // Each line, and the matches it should give, left to right.
 const expected = {
@@ -68,6 +62,23 @@ const expected = {
         ["(example.com)", ["example.com"]],
         ["localhost.dev:3000/api?q=1", ["localhost.dev:3000/api?q=1"]],
         ["example.community", []],
+        ["fast.ai, nixos.wiki and bbc.co.uk; github.com:443", ["fast.ai", "nixos.wiki", "bbc.co.uk", "github.com:443"]],
+        // ...nor a member of something in code, nor part of a longer name.
+        ["self.net(x), this.io = cls.dev", []],
+        ["tf.io.read_file(p) foo.com_bar foo.dev[0]", []],
+        ["index.crates.io-6f17d22bba15001f/serde-1.0.2", []],
+        // A server of your own, by name or by number, with a port or a path.
+        ["Local: http://localhost:5173/ or localhost:5173/settings?tab=x.", ["http://localhost:5173/", "localhost:5173/settings?tab=x"]],
+        ["localhost:3000, not localhost", ["localhost:3000"]],
+        ["127.0.0.1:8080/api/v1 and 192.168.1.1/admin/", ["127.0.0.1:8080/api/v1", "192.168.1.1/admin/"]],
+        ["ping 10.0.0.1, route 10.0.0.0/8, v1.2.3.4", []],
+        // It ends at what is drawn around it, or stands between two.
+        ["https://x.org/a|https://y.org/b", ["https://x.org/a", "https://y.org/b"]],
+        ["│https://x.org/a│ https://y.org/b→ «https://z.org/c»\\", ["https://x.org/a", "https://y.org/b", "https://z.org/c"]],
+        ["**https://x.org/a** *https://y.org/b*", ["https://x.org/a", "https://y.org/b"]],
+        // But not at a sign that may be its own.
+        ["https://x.org/a_b_ https://x.org/a- https://x.org/a/", ["https://x.org/a_b_", "https://x.org/a-", "https://x.org/a/"]],
+        ["https://x.org/a?b=[1,2]&c=3*4", ["https://x.org/a?b=[1,2]&c=3*4"]],
     ],
     path: [
         ["", []],
@@ -93,8 +104,21 @@ const expected = {
         ["src/foo.rs: error", ["src/foo.rs"]],
         ["PATH=/usr/bin:/usr/local/bin", ["/usr/bin:/usr/local/bin"]],
         ["$HOME/bin", ["$HOME/bin"]],
-        ["https://a.b/c", ["https://a.b/c"]],
-        // What is not one: a comment, a bare "/", a number.
+        // On another computer, or in the prompt of a shell.
+        ["scp host:/etc/passwd .", ["/etc/passwd"]],
+        ["(venv) me@laptop:~/Projects/wl-find$ ls", ["~/Projects/wl-find"]],
+        // A directory alone, as `ls -F` and `git status` have it.
+        ["node_modules/ src/ocr/", ["node_modules", "src/ocr"]],
+        // It ends at what is drawn around it, or stands between two.
+        ["│ src/main.rs │docs/a.md│ a/b.c→", ["src/main.rs", "docs/a.md", "a/b.c"]],
+        ["src/a.rs,src/b.rs;c.rs **d/e.rs** >out.txt", ["src/a.rs", "src/b.rs", "c.rs", "d/e.rs", "out.txt"]],
+        ["libfoo.so.1.27.1 changelog.Debian.gz", ["libfoo.so.1.27.1", "changelog.Debian.gz"]],
+        // What is not one: a member or a call in code...
+        ["self.foo.bar this.state.x nn.Module, React.Component", []],
+        ["os.path.join(a, b) x.append(y) a.shape[0] f(x).bias (a+b)/x 1/x", []],
+        // ...a date, a word for two, a comment, a bare "/", a number.
+        ["24/7, 1/2, 3.14/2 and 12/27/2026", []],
+        ["N/A, I/O, w/o or w/ e.g. this, i.e. that", []],
         ["// a comment /* block */ x", []],
         ["/ ~/ // */ /*", []],
         ["pi is 3.14 or 2.", []],
