@@ -41,8 +41,9 @@ void to_planes(const Image& image, Rect from, int width, int height, float* plan
 
 // How much ink each pixel of a box of the image holds, from 0 for its ground
 // to 255: the text and what it is written on told apart, whichever is the
-// darker and whatever their colours. Not `legible` where the two are too
-// close to tell.
+// darker and whatever their colours, and each stretch of the box by its own
+// ground, as at a label or at what is selected. Not `legible` where the two are
+// too close to tell.
 //
 // A box is cut generously about its line, so it may hold more than that: the
 // feet of the line above and the heads of the one below, which reach in from
@@ -60,6 +61,9 @@ struct Ink {
     int bottom = 0;
     int above = 0;
     int below = 0;
+    // The rules that were wiped, and the columns where the ground changes.
+    std::vector<Rect> rules = {};
+    std::vector<int> seams = {};
 };
 
 Ink ink_of(const Image& image, Rect box);
@@ -74,11 +78,14 @@ struct Span {
 std::vector<Span> ink_columns(const Ink& ink);
 
 // A character the recogniser read on a line: what it is, how sure it was, and
-// where its middle is along the line, in pixels. A space is one too.
+// where its middle is along the line, in pixels; and what it would have been
+// otherwise. A space is one too.
 struct Letter {
     std::string text;
     float confidence;
     float middle;
+    std::string other = {};
+    float other_confidence = 0;
 };
 
 // The letters of a line that was read in pieces, as one line. The line is cut
@@ -89,42 +96,23 @@ struct Letter {
 // Where they agree on nothing, each keeps the letters on its own side of it.
 std::vector<Letter> join_pieces(const std::vector<std::vector<Letter>>& pieces, const std::vector<int>& cuts, int reach);
 
-// What the ink says of a letter the recogniser read: the box of its ink, half
-// open, and how inked the middle of that is, from 0 for the hollow of an O to
-// 1 for the dot or the slash of a zero (-1 where it has no middle to speak
-// of, as an l has none). Not `known` for a letter with no ink of its own:
-// one that touches the next, or was read where there is nothing.
-struct Shape {
-    bool known = false;
-    int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-    float middle = -1;
+// What the lines of a screen say to each other of their fonts: how wide the
+// cells are in those that mark their zeros, with a dot or a slash.
+struct Fonts {
+    std::mutex mutex;
+    std::vector<float> marked;
 };
 
-// The shape of each of a line's letters, spaces too (which have none): a
-// letter's ink is the blobs nearest it, the dot of an i with its stem.
-std::vector<Shape> shapes_of(const std::vector<Letter>& letters, const Ink& ink);
-
 // A line's letters with what its ink says of them put right. The recogniser
-// reads a line squeezed to one height, so it is unsure of what only size or
-// a detail tells apart, and the ink is not:
+// reads a line squeezed to one height, so it is unsure of what only size, place
+// or a detail tells apart, and the ink is not: a small letter and its capital,
+// a dot and a "·", a zero and an O in a font for code, an l and an I, what is
+// and is not a space, how many underscores a stroke is long, and what was typed
+// where such a font draws one arrow. (The rules are Proof's, in ocr.cc.)
 //
-// - a c, o, s, u, v, w, x or z and its capital are one shape at two sizes:
-//   as tall as the line's capitals and ascenders it is the capital, and as
-//   tall as its small letters the small one;
-// - in a monospaced line a zero has a dot or a slash in it, and an O has
-//   not: an "O" with an inked middle is a zero, and a "0" with an empty one
-//   an O, where another zero of the line is marked, or where it is before a
-//   letter and no part of a number ("Nix0S", but not 100, eth0 or 0xf: a
-//   few such fonts leave their zeros empty);
-// - a bare stroke from above the capitals to below the line is a "|", not
-//   the I or l it is read as, which have serifs in such a font;
-// - underscores side by side are one stroke under the line, read as one of
-//   them, or as a comma, or not at all: it is as many as the cells it lies
-//   under, unless it goes on under the letters beside it, as an underline
-//   does;
-// - a mark read where there is no ink at all is a space, and two letters a
-//   whole cell apart in a monospaced line have one between them.
-std::vector<Letter> proofread(std::vector<Letter> letters, const Ink& ink);
+// `in_doubt` is whether a zero of it may yet be an O, by what lines that are
+// still to be read say of its font: it is to be proofread again after them.
+std::vector<Letter> proofread(const std::vector<Letter>& letters, const Ink& ink, Fonts& fonts, bool& in_doubt);
 
 // A box of text, in the pixels of the detector's map.
 struct Box {
@@ -152,15 +140,19 @@ std::vector<Box> text_boxes(const float* map, int width, int height, const Detec
 // a run of underscores, which lie too low for it, and a line read in two
 // boxes has a space where they meet. Two boxes are one if they are on one
 // row, most of the height of each beside the other, and less than half that
-// height apart.
+// height apart. Each is then grown sideways by a third of its height, for the
+// marks at the ends of a line that the detector leaves out, but no further than
+// half way to the box beside it.
 std::vector<Box> join_boxes(std::vector<Box> boxes);
 
 // A character the recogniser read: its class, how sure it was, and the steps
-// of its output it spans.
+// of its output it spans; and the likeliest other one, where it was surest.
 struct Glyph {
     int index;
     float confidence;
     int first, last;
+    int other = 0;
+    float other_confidence = 0;
 };
 
 // The characters in the recogniser's output, `steps` rows of `classes`

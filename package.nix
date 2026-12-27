@@ -43,16 +43,17 @@
   # The two models wl-find-ocr reads with, as ONNX files: the one that finds
   # the text on a screen, and the one that reads a line of it, which carries
   # the list of its characters with it. PaddleOCR's (Apache 2.0), as RapidOCR
-  # publishes them: PP-OCRv6's smallest detector, and PP-OCRv5's recogniser
-  # for English and the accented letters of western Europe. Any other of
-  # RapidOCR's recognisers reads other scripts, slower or less surely.
+  # publishes them: PP-OCRv6's smallest detector, and the middle one of its
+  # three recognisers, for the letters of Europe and for Chinese and Japanese.
+  # The smallest is five times as fast and misreads twice as many lines, and
+  # the largest is slower by far and reads a screen no better.
   detector ? fetchurl {
     url = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_tiny.onnx";
     hash = "sha256-9CwPvSlNlerBpVDhMbJ32sl0YsgCX6S2w87Bt4lL09U=";
   },
   recogniser ? fetchurl {
-    url = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv5/rec/en_PP-OCRv5_rec_mobile.onnx";
-    hash = "sha256-w0Ya3Vm7QyPsupakkqt14G3aQkZ8nj0MGNtdHSGSS+g=";
+    url = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx";
+    hash = "sha256-bzJyRrUDiPPBdq4wS9lXZ+ptwMmukhU++MviELPBSIQ=";
   },
 }:
 let

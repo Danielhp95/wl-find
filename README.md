@@ -143,23 +143,28 @@ few words, each read with a little of its neighbours and sewn back where the
 two readings agree, so that a long line does not keep the rest waiting; on a
 processor with fast and slow cores, the long pieces go to the fast ones. The
 bar shows matches from the lines already read. A 3840x2400 screen full of
-text is read in about 0.4 s on mains power, and in under a second on battery
-with the processor held back (a 24-core laptop).
+text is read in about 0.6 s on a 24-core laptop on mains power, and slower on
+battery with the processor held back.
 
 A recogniser sees every line at one height, so it is unsure of what only size
 or a detail tells apart. wl-find settles those from the pixels of each
 letter:
 
 - a letter that is its own capital at another size (c, o, s, u, v, w, x, z):
-  as tall as the line's capitals it is the capital, and as tall as its small
-  letters the small one;
+  as tall as the capitals it is the capital, and as tall as the small letters
+  the small one;
 - in the monospaced fonts of terminals and editors, a capital O and a zero: a
   programming font puts a dot or a slash in its zero, so `Nix0S` is `NixOS`;
-- there too, a backtick, which is read as an apostrophe or not at all, a
-  `|`, which is read as an I, and underscores side by side, which are read
-  as one: `__init__` is as many as the cells its strokes lie under;
-- a mark read where there is no ink, which is a space, and letters a whole
-  cell apart with no space read between them.
+- an l, a 1 and a capital I: in most fonts the l has a foot to the right and none
+  to the left. In others it is a little taller than the I, and may be told from
+  the 1 by what the recogniser would have read next;
+- a backtick, which is read as an apostrophe or not at all, a `|`, which is
+  read as an I, a dot that was passed over, and underscores side by side, which
+  are read as one: `__init__` is as many as its strokes are long;
+- `->`, `!=` and others that a programming font draws as one sign;
+- spaces that were passed over beside a mark, and in a monospaced font any space:
+  there is one where a cell is empty, and none where none is;
+- a dot or an underscore read where there is no ink, which is none.
 
 To see what wl-find reads off a screen, take a picture of it and read that:
 
@@ -284,14 +289,14 @@ wl-find uses no compositor's IPC, only these Wayland protocols:
 
 GNOME has no layer-shell, so wl-find cannot run there.
 
-The package ships the two models (9 MiB), ONNX Runtime's library alone, and a
+The package ships the two models (22 MiB), ONNX Runtime's library alone, and a
 Quickshell built with just the features the bar uses, so its closure is about
-940 MiB. Most of that is Qt.
+950 MiB. Most of that is Qt.
 
 Small text on a scale-1 output is read less reliably than on a HiDPI one.
 Some characters look too much alike to be told apart everywhere: `l` and `I`
-in many interface fonts, and `1` and `l` in some monospaced ones, so `api/v1`
-may come out `api/vl`.
+in some interface fonts, and `1` and `l` in some monospaced ones, so `l1_loss`
+may come out `11_loss`.
 
 Everything else comes with the package: Quickshell, grim, wl-kbptr,
 wl-clipboard, `wl-find-ocr`, which reads the screen, and `wl-find-helper`, a
@@ -303,17 +308,16 @@ xdg-utils ships would add some 200 MiB to the closure.
 
 The models are PaddleOCR's (Apache 2.0), as
 [RapidOCR](https://github.com/RapidAI/RapidOCR) publishes them for ONNX
-Runtime: PP-OCRv6's smallest detector, and PP-OCRv5's recogniser for English,
-which also reads the accented letters of western Europe. Other scripts need
-another recogniser, which is a package argument. PP-OCRv6's own reads some
-fifty languages, Chinese and Japanese among them; on English it does as well
-on the benchmark above, and takes a tenth longer:
+Runtime: PP-OCRv6's smallest detector, and the middle one of its three
+recognisers, which reads the languages of Europe that are written in Latin
+letters, and Chinese and Japanese. Other scripts need another recogniser, which
+is a package argument. For Cyrillic:
 
 ```nix
 programs.wl-find.package = inputs.wl-find.packages.${system}.default.override {
   recogniser = pkgs.fetchurl {
-    url = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx";
-    hash = "sha256-bzJyRrUDiPPBdq4wS9lXZ+ptwMmukhU++MviELPBSIQ=";
+    url = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile.onnx";
+    hash = "sha256-kPdhtL/M4MjFYcDLXIh7CXHT7AHDIWS99zdKNbCYJxE=";
   };
 };
 ```

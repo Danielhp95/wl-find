@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace wlfind {
 
@@ -268,6 +270,93 @@ std::vector<Blob> blobs_of(int width, int height, Value value) {
     return whole;
 }
 
+using Shade = std::array<int, 3>;
+
+// How far apart two shades are, in the channel they are furthest apart in.
+int apart(const Shade& a, const Shade& b) { return std::max({std::abs(a[0] - b[0]), std::abs(a[1] - b[1]), std::abs(a[2] - b[2])}); }
+
+Shade shade_at(const Image& image, int x, int y) {
+    const uint8_t* pixel = &image.data[(static_cast<size_t>(y) * image.width + x) * 3];
+    return {pixel[0], pixel[1], pixel[2]};
+}
+
+// Ink no further than this from its ground is no writing, and two grounds no
+// further apart are one.
+const int FAINTEST = 24;
+
+// What part of an image is written on: the commonest shade of each channel, as
+// text covers less of a line than its ground does. Counted a few shades
+// together, as a ground is seldom one shade exactly.
+Shade ground_of(const Image& image, Rect box) {
+    std::array<std::array<long, 256>, 3> count{};
+    for (int y = box.y1; y < box.y2; y++)
+        for (int x = box.x1; x < box.x2; x++) {
+            const Shade shade = shade_at(image, x, y);
+            for (int c = 0; c < 3; c++) count[c][shade[c]]++;
+        }
+    Shade ground = {0, 0, 0};
+    for (int c = 0; c < 3; c++) {
+        long most = -1;
+        for (int v = 0; v < 256; v++) {
+            long about = 0;
+            for (int d = std::max(v - 2, 0); d <= std::min(v + 2, 255); d++) about += count[c][d];
+            // Of shades as common, the one most common itself.
+            if (about > most || (about == most && count[c][v] > count[c][ground[c]])) {
+                most = about;
+                ground[c] = v;
+            }
+        }
+    }
+    return ground;
+}
+
+// Some columns of a line's box that are on one ground.
+struct Stretch {
+    int from, to;
+    Shade ground;
+};
+
+// Most lines are one stretch, but a label, what is selected and the parts of a
+// status line are each on a ground of their own: a column is on the one there
+// is most of about it.
+std::vector<Stretch> stretches_of(const Image& image, Rect box) {
+    const int height = box.y2 - box.y1, width = box.x2 - box.x1, reach = std::max(2, height / 4);
+    std::vector<Shade> grounds = {ground_of(image, box)};
+    for (int x = box.x1; x < box.x2; x += height / 2 + 1) {
+        const Shade here = ground_of(image, {x, box.y1, std::min(x + height, box.x2), box.y2});
+        if (std::all_of(grounds.begin(), grounds.end(), [&](const Shade& known) { return apart(here, known) > FAINTEST; })) grounds.push_back(here);
+    }
+    if (grounds.size() == 1) return {{0, width, grounds[0]}};
+    // How much there is of each up to a column, on the rows in the middle: the
+    // others may show the ground of the line above, or of the one below.
+    std::vector<std::vector<int>> up_to(grounds.size(), {0});
+    for (int x = box.x1; x < box.x2; x++)
+        for (size_t g = 0; g < grounds.size(); g++) {
+            int rows = 0;
+            for (int y = box.y1 + height / 4; y < box.y2 - height / 4; y++) rows += apart(shade_at(image, x, y), grounds[g]) <= FAINTEST / 2;
+            up_to[g].push_back(up_to[g].back() + rows);
+        }
+    std::vector<Stretch> stretches;
+    for (int x = 0; x < width; x++) {
+        auto about = [&](size_t g) { return up_to[g][std::min(x + reach + 1, width)] - up_to[g][std::max(x - reach, 0)]; };
+        size_t most = 0;
+        for (size_t g = 1; g < grounds.size(); g++)
+            if (about(g) > about(most)) most = g;
+        if (stretches.empty() || stretches.back().ground != grounds[most]) stretches.push_back({x, x, grounds[most]});
+        stretches.back().to = x + 1;
+    }
+    return stretches;
+}
+
+// One space between words, and none at either end.
+std::vector<Letter> tidy(const std::vector<Letter>& line) {
+    std::vector<Letter> letters;
+    for (const Letter& letter : line)
+        if (letter.text != " " || (!letters.empty() && letters.back().text != " ")) letters.push_back(letter);
+    if (!letters.empty() && letters.back().text == " ") letters.pop_back();
+    return letters;
+}
+
 }  // namespace
 
 Ink ink_of(const Image& image, Rect box) {
@@ -279,62 +368,59 @@ Ink ink_of(const Image& image, Rect box) {
     ink.bottom = ink.below = ink.height;
     if (pixels == 0) return ink;
 
-    // The ground is the commonest shade of each channel: text covers less of
-    // a line than what it is written on does. Counted a few shades together,
-    // as a ground is seldom one shade exactly.
-    int ground[3];
-    for (int c = 0; c < 3; c++) {
-        long count[256] = {};
-        for (int y = 0; y < ink.height; y++) {
-            const uint8_t* row = &image.data[(static_cast<size_t>(box.y1 + y) * image.width + box.x1) * 3 + c];
-            for (int x = 0; x < ink.width; x++) count[row[x * 3]]++;
-        }
-        long most = -1;
-        for (int v = 0; v < 256; v++) {
-            long about = 0;
-            for (int d = -2; d <= 2; d++)
-                if (v + d >= 0 && v + d < 256) about += count[v + d];
-            // Of shades as common, the one most common itself.
-            if (about > most || (about == most && count[v] > count[ground[c]])) {
-                most = about;
-                ground[c] = v;
+    // A pixel is as inked as it is far from its ground.
+    const std::vector<Stretch> stretches = stretches_of(image, box);
+    auto at = [&](int x, int y) -> uint8_t& { return ink.data[static_cast<size_t>(y) * ink.width + x]; };
+    auto off = [&](int x, int y, const Shade& ground) { return apart(shade_at(image, box.x1 + x, box.y1 + y), ground); };
+    for (const Stretch& stretch : stretches)
+        for (int y = 0; y < ink.height; y++)
+            for (int x = stretch.from; x < stretch.to; x++) at(x, y) = static_cast<uint8_t>(off(x, y, stretch.ground));
+
+    // Two stretches seldom meet in a straight line, as a label has round ends:
+    // what reaches from the one into the other is no ink, nor are the pixels
+    // that fade between them.
+    for (size_t i = 1; i < stretches.size(); i++) {
+        ink.seams.push_back(stretches[i].from);
+        auto clear = [&](int x, int y, int by, const Shade& there) {
+            for (int last = 256; x >= 0 && x < ink.width && (off(x, y, there) <= FAINTEST / 2 || at(x, y) < last); x += by) {
+                last = at(x, y);
+                at(x, y) = 0;
             }
+        };
+        for (int y = 0; y < ink.height; y++) {
+            clear(stretches[i].from - 1, y, -1, stretches[i].ground);
+            clear(stretches[i].from, y, 1, stretches[i - 1].ground);
         }
     }
 
-    // A pixel is as inked as its furthest channel is from the ground, and
-    // full ink is as far as more than a stray pixel or two get.
-    long count[256] = {};
-    for (int y = 0; y < ink.height; y++) {
-        const uint8_t* row = &image.data[(static_cast<size_t>(box.y1 + y) * image.width + box.x1) * 3];
-        uint8_t* out = &ink.data[static_cast<size_t>(y) * ink.width];
-        for (int x = 0; x < ink.width; x++) {
-            int far = 0;
-            for (int c = 0; c < 3; c++) far = std::max(far, std::abs(row[x * 3 + c] - ground[c]));
-            out[x] = static_cast<uint8_t>(far);
-            count[far]++;
-        }
+    // Full ink is as far from its ground as more than a stray pixel or two get.
+    // (Over and under a label is the page: only the rows in the middle tell.)
+    const int edge = stretches.size() > 1 ? ink.height / 4 : 0;
+    std::vector<int> full;
+    for (const Stretch& stretch : stretches) {
+        std::array<long, 256> count{};
+        long area = 0, beyond = 0;
+        for (const Stretch& same : stretches)
+            for (int y = edge; same.ground == stretch.ground && y < ink.height - edge; y++)
+                for (int x = same.from; x < same.to; x++, area++) count[at(x, y)]++;
+        full.push_back(255);
+        while (full.back() > 0 && (beyond += count[full.back()]) < std::max<long>(3, area / 500)) full.back()--;
+        ink.legible = ink.legible || full.back() >= FAINTEST;
     }
-    long few = std::max<long>(3, static_cast<long>(pixels / 500));
-    int full = 255;
-    for (long beyond = 0; full > 0; full--) {
-        beyond += count[full];
-        if (beyond >= few) break;
-    }
-    const int faintest = 24;
-    ink.legible = full >= faintest;
-    if (!ink.legible) {
-        std::fill(ink.data.begin(), ink.data.end(), 0);
-        return ink;
-    }
-    for (uint8_t& v : ink.data) v = static_cast<uint8_t>(std::min(255, (v * 255 + full / 2) / full));
+    for (size_t i = 0; i < stretches.size(); i++)
+        for (int y = 0; y < ink.height; y++)
+            for (int x = stretches[i].from; x < stretches[i].to; x++) at(x, y) = full[i] < FAINTEST ? 0 : static_cast<uint8_t>(std::min(255, (at(x, y) * 255 + full[i] / 2) / full[i]));
+    if (!ink.legible) return ink;
 
     // Rules: no stroke of a letter runs along a row for longer than the box
-    // is tall. They are left faint, not blank: no part of a letter's shape,
-    // but not ground on which a mark could only have been made up either,
-    // as a row of underscores is a rule too.
+    // is tall, but for the "-->" that a font for code draws as one long arrow
+    // through the middle. They are left faint, not blank: no part of a
+    // letter's shape, but not ground on which a mark could only have been made
+    // up either, as a row of underscores is a rule too.
+    const uint8_t faint = 64;
     for (int y = 0; y < ink.height; y++) {
         uint8_t* row = &ink.data[static_cast<size_t>(y) * ink.width];
+        const int longest = std::abs(2 * y - ink.height) * 10 < ink.height * 3 ? 3 * ink.height : ink.height;
         for (int x = 0; x < ink.width;) {
             if (row[x] < 128) {
                 x++;
@@ -342,9 +428,25 @@ Ink ink_of(const Image& image, Rect box) {
             }
             int x1 = x;
             while (x < ink.width && row[x] >= 128) x++;
-            if (x - x1 > ink.height) std::fill(row + x1, row + x, 64);
+            if (x - x1 <= longest) continue;
+            std::fill(row + x1, row + x, faint);
+            if (ink.rules.empty() || ink.rules.back().y2 < y) ink.rules.push_back({x1, y, x, y + 1});
+            Rect& rule = ink.rules.back();
+            rule = {std::min(rule.x1, x1), rule.y1, std::max(rule.x2, x), y + 1};
         }
     }
+    // An underline is broken where a letter hangs down through it, and a bit
+    // of it between two such is short: what is on a rule's rows, with nothing
+    // over it or under it, is more of it.
+    auto inked = [&](int x, int y) { return y >= 0 && y < ink.height && at(x, y) >= 128; };
+    for (Rect& rule : ink.rules)
+        for (int x = 0; x < ink.width; x++)
+            for (int y = rule.y1; y < rule.y2 && !inked(x, rule.y1 - 1) && !inked(x, rule.y2); y++) {
+                if (!inked(x, y)) continue;
+                at(x, y) = faint;
+                rule.x1 = std::min(rule.x1, x);
+                rule.x2 = std::max(rule.x2, x + 1);
+            }
 
     // The line is the band of rows with the most ink, and with it the bands
     // above and below that are clear of the box's edges, as the dot of an i
@@ -502,14 +604,7 @@ std::vector<Letter> join_pieces(const std::vector<std::vector<Letter>>& pieces, 
         line = std::move(sewn);
     }
 
-    // One space between words, and none at either end.
-    std::vector<Letter> tidy;
-    for (const Letter& letter : line) {
-        if (letter.text == " " && (tidy.empty() || tidy.back().text == " ")) continue;
-        tidy.push_back(letter);
-    }
-    if (!tidy.empty() && tidy.back().text == " ") tidy.pop_back();
-    return tidy;
+    return tidy(line);
 }
 
 std::vector<Word> words_of(const std::vector<Letter>& letters, const Ink& ink) {
@@ -606,87 +701,6 @@ std::vector<Word> words_of(const std::vector<Letter>& letters, const Ink& ink) {
 
 namespace {
 
-// How inked the middle of a letter is: across the rows about its middle, the
-// most ink between its left stroke and its right one, past where each fades
-// out. -1 if no row has strokes with anything between them.
-float middle_of(const Ink& ink, const Shape& shape) {
-    int w = shape.x2 - shape.x1, h = shape.y2 - shape.y1;
-    if (w < 3 || h < 5) return -1;
-    int centre = (shape.y1 + shape.y2) / 2;
-    int reach = std::max(1, static_cast<int>(std::lround(0.12 * h)));
-    float most = -1;
-    for (int y = std::max(centre - reach, shape.y1); y <= std::min(centre + reach, shape.y2 - 1); y++) {
-        const uint8_t* row = &ink.data[static_cast<size_t>(y) * ink.width + shape.x1];
-        int l = 0, r = w - 1;
-        while (l < w && row[l] < 128) l++;
-        while (l < w && row[l] >= 128) l++;
-        while (r >= 0 && row[r] < 128) r--;
-        while (r >= 0 && row[r] >= 128) r--;
-        while (l < r && row[l] >= row[l + 1]) l++;
-        while (r > l && row[r] >= row[r - 1]) r--;
-        if (l > r) continue;
-        for (int x = l; x <= r; x++) most = std::max(most, row[x] / 255.0f);
-    }
-    return most;
-}
-
-}  // namespace
-
-std::vector<Shape> shapes_of(const std::vector<Letter>& letters, const Ink& ink) {
-    std::vector<Shape> shapes(letters.size());
-    if (!ink.legible) return shapes;
-    std::vector<Blob> blobs = blobs_of(ink.width, ink.height, [&](int x, int y) { return ink.data[static_cast<size_t>(y) * ink.width + x] >= 128 ? 1 : 0; });
-
-    std::vector<float> steps;
-    for (size_t i = 1; i < letters.size(); i++)
-        if (letters[i].text != " " && letters[i - 1].text != " ") steps.push_back(letters[i].middle - letters[i - 1].middle);
-    std::sort(steps.begin(), steps.end());
-    float pitch = steps.empty() ? 0.6f * static_cast<float>(ink.bottom - ink.top) : steps[steps.size() / 2];
-
-    // A blob is the letter's whose middle is nearest it, if that is within
-    // half a letter; one with the middles of two letters in it is both of
-    // them, touching, and the shape of neither.
-    std::vector<char> touching(letters.size(), 0);
-    for (const Blob& blob : blobs) {
-        int nearest = -1, within = 0;
-        float least = 0, least_off = 0;
-        for (size_t i = 0; i < letters.size(); i++) {
-            if (letters[i].text == " ") continue;
-            float m = letters[i].middle;
-            float away = m < blob.x1 ? blob.x1 - m : m >= blob.x2 ? m - blob.x2 : 0;
-            float off = std::fabs(m - (blob.x1 + blob.x2) / 2.0f);
-            if (away == 0) within++;
-            if (nearest < 0 || away < least || (away == least && off < least_off)) {
-                nearest = static_cast<int>(i);
-                least = away;
-                least_off = off;
-            }
-        }
-        if (nearest < 0 || least > pitch / 2) continue;
-        if (within > 1) {
-            for (size_t i = 0; i < letters.size(); i++)
-                if (letters[i].text != " " && letters[i].middle >= blob.x1 && letters[i].middle < blob.x2) touching[i] = 1;
-            continue;
-        }
-        Shape& shape = shapes[nearest];
-        if (!shape.known) {
-            shape = {true, blob.x1, blob.y1, blob.x2, blob.y2, -1};
-        } else {
-            shape.x1 = std::min(shape.x1, blob.x1);
-            shape.y1 = std::min(shape.y1, blob.y1);
-            shape.x2 = std::max(shape.x2, blob.x2);
-            shape.y2 = std::max(shape.y2, blob.y2);
-        }
-    }
-    for (size_t i = 0; i < shapes.size(); i++) {
-        if (touching[i]) shapes[i] = Shape{};
-        if (shapes[i].known) shapes[i].middle = middle_of(ink, shapes[i]);
-    }
-    return shapes;
-}
-
-namespace {
-
 bool is_digit(const std::string& text) { return text.size() == 1 && text[0] >= '0' && text[0] <= '9'; }
 
 // A letter of any alphabet: what is not ASCII is one unless it is among the
@@ -708,274 +722,500 @@ float median(std::vector<float> values) {
     return values[values.size() / 2];
 }
 
-}  // namespace
+// The box of a letter's ink, half open. Not `known` for a letter with no ink of
+// its own: one that touches the next, or was read where there is nothing.
+struct Shape {
+    bool known = false;
+    int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+};
 
-std::vector<Letter> proofread(std::vector<Letter> letters, const Ink& ink) {
-    if (!ink.legible || letters.empty()) return letters;
-    std::vector<Shape> shapes = shapes_of(letters, ink);
-    const size_t count = letters.size();
-    auto text = [&](size_t i) -> const std::string& {
-        static const std::string none;
-        return i < count ? letters[i].text : none;
-    };
-
-    // The line is monospaced if its letters are all one step apart, by the
-    // middles of their ink: `cell` is that step.
-    std::vector<float> steps, read_steps;
-    for (size_t i = 1; i < count; i++) {
-        if (text(i) == " " || text(i - 1) == " ") continue;
-        read_steps.push_back(letters[i].middle - letters[i - 1].middle);
-        // (An underscore's ink may lie under several cells.)
-        if (shapes[i].known && shapes[i - 1].known && text(i) != "_" && text(i - 1) != "_")
-            steps.push_back((shapes[i].x1 + shapes[i].x2 - shapes[i - 1].x1 - shapes[i - 1].x2) / 2.0f);
+// Ink that hangs together, left to right: a blob, and any over or under it, as
+// the dot of an i is over its stem.
+std::vector<Shape> clusters_of(const Ink& ink) {
+    std::vector<Blob> blobs = blobs_of(ink.width, ink.height, [&](int x, int y) { return ink.data[static_cast<size_t>(y) * ink.width + x] >= 128 ? 1 : 0; });
+    std::sort(blobs.begin(), blobs.end(), [](const Blob& a, const Blob& b) { return a.x1 < b.x1; });
+    std::vector<Shape> clusters;
+    for (const Blob& blob : blobs) {
+        Shape next = {true, blob.x1, blob.y1, blob.x2, blob.y2};
+        for (size_t k = clusters.size(); k-- > 0;) {
+            const Shape c = clusters[k];
+            if ((std::min(c.x2, next.x2) - std::max(c.x1, next.x1)) * 2 < std::min(c.x2 - c.x1, next.x2 - next.x1)) continue;
+            next = {true, std::min(c.x1, next.x1), std::min(c.y1, next.y1), std::max(c.x2, next.x2), std::max(c.y2, next.y2)};
+            clusters.erase(clusters.begin() + static_cast<long>(k));
+        }
+        clusters.push_back(next);
     }
-    float pitch = read_steps.empty() ? 0.6f * static_cast<float>(ink.bottom - ink.top) : median(read_steps);
+    std::sort(clusters.begin(), clusters.end(), [](const Shape& a, const Shape& b) { return a.x1 + a.x2 < b.x1 + b.x2; });
+    return clusters;
+}
+
+// The shape of each letter, and the ink that is no letter's. A letter is read a
+// few pixels off its ink, as far as the next one is in small type; but letters
+// and ink come in one order, and of all the ways to pair them off in it, this
+// is the one that moves the letters least.
+std::vector<Shape> pair_off(const std::vector<Letter>& letters, const Ink& ink, std::vector<Shape>& unread) {
+    const std::vector<Shape> clusters = clusters_of(ink);
+    std::vector<size_t> read;
+    std::vector<float> steps = {0.6f * static_cast<float>(ink.bottom - ink.top)};
+    for (size_t i = 0; i < letters.size(); i++) {
+        if (letters[i].text == " ") continue;
+        if (!read.empty() && read.back() + 1 == i) steps.push_back(letters[i].middle - letters[i - 1].middle);
+        read.push_back(i);
+    }
+    const float pitch = std::max(1.0f, median(steps));
+    auto text = [&](size_t k) -> const std::string& { return letters[read[k]].text; };
+    auto width_of = [&](size_t k) { return pitch * (among(text(k), ".,:;'`|!iIjlft1()[]{}/\\\"") ? 0.45f : among(text(k), "mwMW%@") ? 1.4f : 0.95f); };
+
+    // The least it costs to be done with so many of both, and how many of each
+    // the last step to there took.
+    struct Step {
+        float cost = 1e9f;
+        size_t letters = 0, clusters = 0;
+    };
+    const size_t n = read.size(), m = clusters.size();
+    std::vector<Step> best((n + 1) * (m + 1));
+    best[0].cost = 0;
+    for (size_t i = 0; i <= n; i++)
+        for (size_t j = 0; j <= m; j++) {
+            // Ink from x1 to x2 is `count` letters side by side: as far as that
+            // moves them, and as much wider or narrower than them as it is.
+            auto step = [&](size_t count, size_t of_clusters, float cost, int x1 = 0, int x2 = 0) {
+                float wide = 0;
+                for (size_t k = i; k < i + count; k++) wide += width_of(k);
+                float x = static_cast<float>(x1);
+                const float width = static_cast<float>(x2 - x1);
+                for (size_t k = i; k < i + count && of_clusters > 0; k++) {
+                    const float each = width_of(k) / wide * width, off = (letters[read[k]].middle - x - each / 2) / pitch;
+                    cost += off * off;
+                    x += each;
+                }
+                if (count > 0 && of_clusters > 0) cost += (count == 1 ? 0.4f : 1.5f) * std::fabs(width - wide) / std::max(width, wide);
+                cost += best[i * (m + 1) + j].cost;
+                Step& to = best[(i + count) * (m + 1) + j + of_clusters];
+                if (cost < to.cost) to = {cost, count, of_clusters};
+            };
+            // Ink that was not read, which is seldom a whole letter's, and a
+            // letter where there is none, which it is seldom sure of.
+            const bool tall = j < m && 2 * (clusters[j].y2 - clusters[j].y1) > ink.bottom - ink.top;
+            if (j < m) step(0, 1, tall ? 1 : 0.8f);
+            if (i < n) step(1, 0, 0.8f * letters[read[i]].confidence);
+            if (i == n || j == m) continue;
+            const Shape& ink_here = clusters[j];
+            step(1, 1, 0, ink_here.x1, ink_here.x2);
+            // One letter in two parts, where a thin bit of it is too faint.
+            if (j + 1 < m && clusters[j + 1].x1 - ink_here.x2 <= 1) step(1, 2, 0.5f, ink_here.x1, std::max(ink_here.x2, clusters[j + 1].x2));
+            // A few that touch, as underscores always do.
+            for (size_t count = 2; i + count <= n && static_cast<float>(count) * 0.4f * pitch < static_cast<float>(ink_here.x2 - ink_here.x1); count++)
+                step(count, 1, 0.2f * static_cast<float>(count - 1), ink_here.x1, ink_here.x2);
+        }
+    std::vector<Shape> shapes(letters.size());
+    for (size_t i = n, j = m; i > 0 || j > 0;) {
+        const Step& step = best[i * (m + 1) + j];
+        i -= step.letters;
+        j -= step.clusters;
+        if (step.letters == 0) unread.insert(unread.begin(), clusters[j]);
+        if (step.letters == 0 || step.clusters == 0) continue;
+        const Shape &first = clusters[j], &last = clusters[j + step.clusters - 1];
+        Shape shape = {step.letters == 1, first.x1, std::min(first.y1, last.y1), std::max(first.x2, last.x2), std::max(first.y2, last.y2)};
+        for (size_t k = i; k < i + step.letters; k++) shapes[read[k]] = shape;
+    }
+    return shapes;
+}
+
+// A letter, and its ink.
+struct Sign {
+    Letter letter;
+    Shape shape;
+};
+
+// How tall letters are, in pixels: the capitals and the small ones, from the
+// row they all stand on.
+struct Heights {
+    bool known = false;
+    float bottom = 0, tall = 0, small = 0;
+};
+
+// A line being proofread, a method to a rule.
+class Proof {
+public:
+    Proof(const std::vector<Letter>& letters, const Ink& ink, Fonts& fonts) : ink(ink), fonts(fonts) {
+        const std::vector<Shape> shapes = pair_off(letters, ink, unread);
+        for (size_t i = 0; i < letters.size(); i++) signs.push_back({letters[i], shapes[i]});
+        heights = heights_of(0, signs.size());
+        find_cells();
+    }
+
+    // Whether another line may yet tell a zero of this one from an O.
+    bool in_doubt = false;
+
+    std::vector<Letter> read() {
+        if (heights.known) {
+            put_marks_right();
+            spell_out_signs();
+        }
+        // (In smaller type, a pixel is too much of a letter.)
+        const bool large = heights.tall >= 9;
+        if (large || monospaced) tell_l_by_its_tail();
+        for (size_t first = 0, last; large && first < signs.size(); first = last) {
+            last = first + 1;
+            while (last < signs.size() && !stands_apart(last)) last++;
+            set_sizes(first, last);
+            if (!monospaced) tell_l_from_I(first, last);
+        }
+        if (monospaced) {
+            tell_zeros();
+        } else {
+            find_underscores_in_an_underline();
+        }
+        set_spaces();
+
+        std::vector<Letter> letters;
+        for (const Sign& sign : signs) letters.push_back(sign.letter);
+        return tidy(letters);
+    }
+
+private:
+    const Ink& ink;
+    Fonts& fonts;
+    std::vector<Sign> signs;
+    std::vector<Shape> unread;
+    Heights heights;
+    // Where the line is monospaced, how wide a cell of it is.
     bool monospaced = false;
     float cell = 0;
-    if (steps.size() >= 8) {
-        cell = median(steps);
-        size_t even = 0;
-        for (float step : steps) even += std::fabs(step - cell) < 0.15f * cell;
-        monospaced = even * 100 >= steps.size() * 85;
+
+    // The letter in place i, and none before the first or past the last.
+    const std::string& text(size_t i) const {
+        static const std::string none;
+        return i < signs.size() ? signs[i].letter.text : none;
+    }
+    bool plain(size_t i) const { return is_letter(text(i)) || is_digit(text(i)); }
+    void set(size_t i, const std::string& to) { signs[i].letter.text = to; }
+    const Shape& shape(size_t i) const { return signs[i].shape; }
+    float middle(size_t i) const { return shape(i).known ? static_cast<float>(shape(i).x1 + shape(i).x2) / 2 : signs[i].letter.middle; }
+    int at(int x, int y) const { return x >= 0 && x < ink.width && y >= 0 && y < ink.height ? ink.data[static_cast<size_t>(y) * ink.width + x] : 0; }
+
+    // By the letters that are surely as tall as a capital, and those that are
+    // surely small. With only one kind to go by, a small letter is about three
+    // quarters of a capital.
+    Heights heights_of(size_t first, size_t last) const {
+        std::vector<float> talls, smalls, bottoms;
+        for (size_t i = first; i < last; i++) {
+            if (!shape(i).known) continue;
+            if (among(text(i), "ABDEFGHIJKLMNPQRTYbdfhkl123456789")) talls.push_back(static_cast<float>(shape(i).y1));
+            if (among(text(i), "aegmnpqry")) smalls.push_back(static_cast<float>(shape(i).y1));
+            if (plain(i) && !among(text(i), "gjpqyQJ")) bottoms.push_back(static_cast<float>(shape(i).y2));
+        }
+        if (bottoms.empty() || (talls.empty() && smalls.empty())) return {};
+        const float bottom = median(bottoms), small_of_tall = 0.74f;
+        const float tall = talls.empty() ? (bottom - median(smalls)) / small_of_tall : bottom - median(talls);
+        const float small = smalls.empty() ? tall * small_of_tall : bottom - median(smalls);
+        return {tall - small >= 2, bottom, tall, small};
     }
 
-    // A mark read where there is no ink at all, not even a faint stroke, is
-    // nothing but a gap.
-    for (size_t i = 0; i < count; i++) {
-        if (text(i) == " " || is_letter(text(i)) || is_digit(text(i))) continue;
-        int x1 = std::max(static_cast<int>(letters[i].middle - 0.4f * pitch), 0);
-        int x2 = std::min(static_cast<int>(letters[i].middle + 0.4f * pitch) + 1, ink.width);
-        bool inked = false;
-        for (int y = 0; y < ink.height && !inked; y++)
-            for (int x = x1; x < x2 && !inked; x++) inked = ink.data[static_cast<size_t>(y) * ink.width + x] >= 64;
-        if (!inked) letters[i].text = " ";
+    // The line is monospaced if its letters are whole numbers of cells apart,
+    // whatever is between them.
+    void find_cells() {
+        std::vector<float> steps, to_next;
+        for (size_t i = 0, last = signs.size(); i < signs.size(); i++) {
+            if (!shape(i).known || !plain(i)) continue;
+            if (last < i) steps.push_back(middle(i) - middle(last));
+            if (last + 1 == i) to_next.push_back(steps.back());
+            last = i;
+        }
+        if (to_next.size() < 5) return;
+        cell = median(to_next);
+        if (cell < 2) return;
+        float even = 0, cells = 0, length = 0;
+        for (float step : steps) {
+            const float n = std::round(step / cell);
+            if (std::fabs(step - n * cell) >= 0.15f * cell) continue;
+            even++;
+            cells += n;
+            length += step;
+        }
+        monospaced = even >= 0.8f * static_cast<float>(steps.size());
+        if (cells > 0) cell = length / cells;
     }
 
-    // How tall the line's capitals and its small letters are, from its
-    // bottom: by those that are surely one or the other. With only one kind
-    // to go by, a small letter is about three quarters of a capital.
-    std::vector<float> talls, smalls, bottoms;
-    for (size_t i = 0; i < count; i++) {
-        if (!shapes[i].known) continue;
-        if (among(text(i), "ABDEFGHIJKLMNPQRTYbdfhkl123456789")) talls.push_back(static_cast<float>(shapes[i].y1));
-        if (among(text(i), "aegmnpqry")) smalls.push_back(static_cast<float>(shapes[i].y1));
-        if ((is_letter(text(i)) || is_digit(text(i))) && !among(text(i), "gjpqyQJ")) bottoms.push_back(static_cast<float>(shapes[i].y2));
-    }
-    const float small_of_tall = 0.74f;
-    float tall = 0, small = 0;
-    bool measured = !bottoms.empty() && (!talls.empty() || !smalls.empty());
-    float bottom = bottoms.empty() ? 0 : median(bottoms);
-    if (measured) {
-        tall = talls.empty() ? (bottom - median(smalls)) / small_of_tall : bottom - median(talls);
-        small = smalls.empty() ? (bottom - median(talls)) * small_of_tall : bottom - median(smalls);
-        measured = tall - small >= 2;
-    }
-    // 1 for a letter as tall as the capitals, -1 for one as tall as the
-    // small letters, 0 for one between the two, or with nothing to tell by.
-    auto height = [&](size_t i) {
-        if (!measured || !shapes[i].known) return 0;
-        float h = bottom - static_cast<float>(shapes[i].y1);
-        // Ink well above the capitals is not a letter's alone: the end of
-        // a button, an icon, a border.
-        if (h > 1.25f * tall) return 0;
-        float between = (tall + small) / 2, clear = 0.15f * (tall - small);
-        return h > between + clear ? 1 : h < between - clear ? -1 : 0;
-    };
-
-    // One shape at two sizes.
-    const std::string smalls_alike = "cosuvwxz", talls_alike = "COSUVWXZ";
-    for (size_t i = 0; i < count; i++) {
-        if (text(i).size() != 1) continue;
-        size_t as_small = smalls_alike.find(text(i)[0]), as_tall = talls_alike.find(text(i)[0]);
-        if (as_small != std::string::npos && height(i) > 0) letters[i].text = std::string(1, talls_alike[as_small]);
-        if (as_tall != std::string::npos && height(i) < 0) letters[i].text = std::string(1, smalls_alike[as_tall]);
-        // ...unless it is among digits: some fonts' figures are no taller
-        // than their small letters.
-        if (text(i) == "0" && height(i) < 0 && !is_digit(text(i - 1)) && !is_digit(text(i + 1))) letters[i].text = "o";
+    // The mark that ink is, by its size and its place on the line, or none.
+    std::string mark_of(const Shape& s) const {
+        const float tall = heights.tall, w = static_cast<float>(s.x2 - s.x1) / tall, h = static_cast<float>(s.y2 - s.y1) / tall;
+        const float top = (heights.bottom - static_cast<float>(s.y1)) / tall, bottom = (heights.bottom - static_cast<float>(s.y2)) / tall;
+        if (w <= 0.32f && h <= 0.32f && std::fabs(bottom) <= 0.13f) return ".";
+        if (w >= 0.4f && h <= 0.2f && top <= 0.05f) return "_";
+        if (w <= 0.32f && h >= 0.8f && top <= 0.85f && bottom <= -0.1f) return "¡";
+        if (!monospaced) return "";
+        // An apostrophe is narrower for its height, and an I and an l do not go
+        // through the line.
+        if (w >= 0.7f * h && w <= 0.4f && h <= 0.45f && top >= 0.85f && top <= 1.35f) return "`";
+        if (w <= 0.22f && top >= 1 && bottom <= -0.1f) return "|";
+        return "";
     }
 
-    if (monospaced) {
-        // Zeros and capital Os, by their middles.
-        // A middle is surely inked from half way up, in a letter wide enough
-        // to have a middle apart from its strokes.
-        const float inked = 0.5f, empty = 0.2f;
-        auto ring = [&](size_t i) {
-            return (text(i) == "0" || text(i) == "O" || text(i) == "o") && shapes[i].known && height(i) >= 0 && shapes[i].x2 - shapes[i].x1 >= 5;
+    // Marks that were read as another, that were not read, and that were made
+    // up.
+    void put_marks_right() {
+        std::erase_if(signs, [&](const Sign& s) {
+            return !s.shape.known && ((s.letter.text == "." && s.letter.confidence < 0.9f)
+                || (s.letter.text == "_" && s.shape.x2 == 0 && ink.rules.empty() && s.letter.confidence < 0.7f));
+        });
+        for (size_t i = 0; i < signs.size(); i++) {
+            static const std::vector<std::string> doubtful = {"·", "⋅", "。", "´", "'", "‘", "^", ",", "-", "—", "I", "l"};
+            if (!shape(i).known || std::find(doubtful.begin(), doubtful.end(), text(i)) == doubtful.end()) continue;
+            const std::string mark = mark_of(shape(i));
+            if (!mark.empty() && !(text(i) == "," && mark == ".") && !(is_letter(text(i)) && mark != "|")) set(i, mark);
+        }
+        for (const Shape& found : unread) {
+            std::string mark = mark_of(found);
+            // (A dot has nothing over it, and a bit of a thin slash the rest of it.)
+            bool goes_on = false;
+            for (int x = found.x1 - 1; x <= found.x2; x++) goes_on = goes_on || at(x, found.y1 - 2) >= 90;
+            if (mark == "." && goes_on) continue;
+            const float where = static_cast<float>(found.x1 + found.x2) / 2;
+            size_t next = 0;
+            while (next < signs.size() && (text(next) == " " || middle(next) < where)) next++;
+            size_t last = next;
+            while (last > 0 && text(last - 1) == " ") last--;
+            // Beside the nearer of the letters either side of it, if it is not
+            // a bit of one: in a cell of its own.
+            const float far = 1e9f, room = monospaced ? 0.6f * cell : 0, near = monospaced ? 1.2f * cell : 0.8f * heights.tall;
+            const bool after = last > 0 && shape(last - 1).known, before = next < signs.size() && shape(next).known;
+            // Two of a kind side by side may have been read as one. (The strokes of
+            // a double quote are one of it, and so are the halves of a W.)
+            auto alike = [&](const Shape& s) { return std::abs(s.x2 - s.x1 - found.x2 + found.x1) <= 1 && std::abs(s.y1 - found.y1) <= 1 && std::abs(s.y2 - found.y2) <= 1; };
+            if (mark.empty() && after && alike(shape(last - 1))) mark = text(last - 1);
+            if (mark.empty() && before && alike(shape(next))) mark = text(next);
+            if (mark.empty() || among(mark, "\"Ww")) continue;
+            // It is that of one which was read, but put elsewhere.
+            if ((!after && text(last - 1) == mark) || (!before && text(next) == mark)) continue;
+            if ((after && where - middle(last - 1) < room) || (before && middle(next) - where < room)) continue;
+            const float to_last = after ? static_cast<float>(found.x1 - shape(last - 1).x2) : far, to_next = before ? static_cast<float>(shape(next).x1 - found.x2) : far;
+            if (std::min(to_last, to_next) > near) continue;
+            signs.insert(signs.begin() + static_cast<long>(to_last <= to_next ? last : next), {{mark, 1, where}, found});
+        }
+    }
+
+    // Signs that are drawn as one. Fonts for code do so with "->", "!=" and
+    // "===", and underscores side by side are one stroke in any: they are as
+    // many characters as their ink is long.
+    void spell_out_signs() {
+        auto typed = [&](size_t i) -> std::string {
+            static const std::pair<const char*, const char*> drawn[] = {{"→", "->"}, {"⇒", "=>"}, {"←", "<-"}, {"≠", "!="}, {"≤", "<="}, {"≥", ">="}, {"≡", "==="}, {"▶", "|>"}, {"»", ">>"}, {"«", "<<"}, {"—", "-"}, {"–", "-"}, {"∼", "~"}};
+            if (text(i) == "_" || (monospaced && among(text(i), "-=+*#~"))) return text(i);
+            for (const auto& [sign, characters] : drawn)
+                if (monospaced && text(i) == sign) return characters;
+            return "";
         };
-        bool marks_zeros = false;
-        for (size_t i = 0; i < count; i++)
-            if (ring(i) && (text(i) != "o" || height(i) > 0) && shapes[i].middle >= inked) {
-                letters[i].text = "0";
-                marks_zeros = true;
+        for (size_t last = signs.size(); last > 0; last--) {
+            size_t first = last;
+            std::string by;
+            int x1 = ink.width, x2 = 0;
+            bool shared = false;
+            for (; first > 0 && !typed(first - 1).empty() && (first == last || (text(first - 1) == "_") == (by[0] == '_')); first--) {
+                const Shape& s = shape(first - 1);
+                by = typed(first - 1) + by;
+                shared = shared || !s.known;
+                // (Not the ink of a letter that an underscore touches.)
+                if (s.x2 == 0 || (by[0] == '_' && static_cast<float>(s.y1) < heights.bottom - 0.1f * heights.tall)) continue;
+                x1 = std::min(x1, s.x1);
+                x2 = std::max(x2, s.x2);
             }
-        auto hollow = [&](size_t i) { return i < count && text(i) == "0" && shapes[i].known && shapes[i].middle >= 0 && shapes[i].middle < empty; };
-        // A digit that is surely one: not a zero that may be an O.
-        auto digit = [&](size_t i) { return i < count && is_digit(text(i)) && !hollow(i); };
-        std::vector<size_t> to_o;
-        for (size_t i = 0; i < count; i++) {
-            if (!hollow(i) || height(i) < 0) continue;
-            if (marks_zeros) {
-                to_o.push_back(i);
-                continue;
+            if (x1 >= x2) continue;
+            const float wide = static_cast<float>(x2 - x1);
+            const size_t count = std::max<size_t>(1, static_cast<size_t>(std::lround(wide / (monospaced ? cell : 0.71f * heights.tall))));
+            // (A font may have arrows of its own, which are in one cell.)
+            if (count == 1 && last - first == 1 && (by.size() == 1 || text(first) == "→" || text(first) == "←")) continue;
+            for (size_t k = by.size(); k-- > 1 && shared;)
+                if (by.size() > count && by[k] == by[k - 1]) by.erase(k, 1);
+            // "-->" is a longer "->", and "<--" and "!==" of "<-" and "!=".
+            while (by.size() < count) by.insert(by.back() == '>' ? 0 : by.size(), 1, by.back() == '>' ? by.front() : by.back());
+            const float each = wide / static_cast<float>(by.size());
+            const Shape old = shape(first);
+            signs.erase(signs.begin() + static_cast<long>(first), signs.begin() + static_cast<long>(last));
+            for (size_t k = by.size(); k-- > 0;) {
+                const float from = static_cast<float>(x1) + each * static_cast<float>(k);
+                signs.insert(signs.begin() + static_cast<long>(first), {{std::string(1, by[k]), 1, from + each / 2}, {true, static_cast<int>(from), old.y1, static_cast<int>(from + each), old.y2}});
             }
-            // Before a letter, in a word with no digit in it: not 100, nor
-            // E0308, nor the eth0 of a font that leaves its zeros empty...
-            size_t first = i, last = i;
-            while (first > 0 && (is_letter(text(first - 1)) || is_digit(text(first - 1)))) first--;
-            while (last + 1 < count && (is_letter(text(last + 1)) || is_digit(text(last + 1)))) last++;
-            bool number = false;
-            for (size_t k = first; k <= last; k++) number = number || digit(k);
-            // ...nor 0xf.
-            bool prefix = among(text(i + 1), "xXbo") && (digit(i + 2) || hollow(i + 2) || among(text(i + 2), "abcdefABCDEF"));
-            if (is_letter(text(i + 1)) && !number && !prefix) to_o.push_back(i);
-        }
-        for (size_t i : to_o) letters[i].text = "O";
-
-        // A bare stroke from above the capitals to below the line.
-        for (size_t i = 0; i < count; i++) {
-            if (!among(text(i), "Il") || !shapes[i].known || !measured) continue;
-            const Shape& shape = shapes[i];
-            bool bare = static_cast<float>(shape.x2 - shape.x1) <= 0.3f * cell;
-            bool through = static_cast<float>(shape.y2) >= bottom + 0.15f * tall && bottom - static_cast<float>(shape.y1) >= tall;
-            if (bare && through) letters[i].text = "|";
-        }
-
-        // A backtick: a small stroke at the top of the line that leans down
-        // from the left, which is read as an apostrophe or an accent, or not
-        // read at all.
-        auto backtick = [&](int x1, int y1, int x2, int y2) {
-            float w = static_cast<float>(x2 - x1), h = static_cast<float>(y2 - y1);
-            if (!measured || w < 3 || h < 3 || h > 0.45f * tall || w > 0.6f * cell) return false;
-            if (static_cast<float>(y2) > bottom - 0.55f * small || static_cast<float>(y1) < bottom - 1.35f * tall) return false;
-            // The middle of the ink in its lower half, less that in its upper.
-            double sums[2] = {0, 0}, weights[2] = {0, 0};
-            for (int y = y1; y < y2; y++)
-                for (int x = x1; x < x2; x++) {
-                    int v = ink.data[static_cast<size_t>(y) * ink.width + x];
-                    if (v < 64) continue;
-                    int half = (y - y1) * 2 >= y2 - y1;
-                    sums[half] += v * (x + 0.5);
-                    weights[half] += v;
-                }
-            if (weights[0] == 0 || weights[1] == 0) return false;
-            return sums[1] / weights[1] - sums[0] / weights[0] >= 0.2 * w;
-        };
-        for (size_t i = 0; i < count; i++) {
-            if (text(i) == " " || is_letter(text(i)) || is_digit(text(i)) || !shapes[i].known) continue;
-            if (backtick(shapes[i].x1, shapes[i].y1, shapes[i].x2, shapes[i].y2)) letters[i].text = "`";
-        }
-        for (const Blob& blob : blobs_of(ink.width, ink.height, [&](int x, int y) { return ink.data[static_cast<size_t>(y) * ink.width + x] >= 128 ? 1 : 0; })) {
-            if (!backtick(blob.x1, blob.y1, blob.x2, blob.y2)) continue;
-            // Only where nothing was read: no letter within half a cell.
-            bool read = false;
-            size_t before = 0;
-            for (size_t i = 0; i < letters.size(); i++) {
-                float m = letters[i].middle;
-                if (m < (blob.x1 + blob.x2) / 2.0f) before = i + 1;
-                if (letters[i].text == " ") continue;
-                float away = m < blob.x1 ? blob.x1 - m : m >= blob.x2 ? m - blob.x2 : 0;
-                read = read || away <= cell / 2;
-            }
-            if (read) continue;
-            letters.insert(letters.begin() + static_cast<long>(before), {"`", 1, (blob.x1 + blob.x2) / 2.0f});
-            shapes.insert(shapes.begin() + static_cast<long>(before), {true, blob.x1, blob.y1, blob.x2, blob.y2, -1});
-        }
-
-        // Underscores side by side run into one stroke under the line, which
-        // is read as one underscore, as a comma or a dash, or not at all: it
-        // is as many underscores as the cells it lies under. A column is
-        // such a stroke's if all its ink is below the letters.
-        if (measured) {
-            const int below = static_cast<int>(std::lround(bottom));
-            auto at = [&](int x, int y) {
-                return x >= 0 && x < ink.width && y >= 0 && y < ink.height ? ink.data[static_cast<size_t>(y) * ink.width + x] : 0;
-            };
-            auto bare = [&](int x) {
-                bool under = false;
-                for (int y = 0; y < ink.height; y++) {
-                    if (at(x, y) < 64) continue;
-                    if (y < below) return false;
-                    under = true;
-                }
-                return under;
-            };
-            std::vector<Span> strokes;
-            for (int x = 0; x < ink.width;) {
-                if (!bare(x)) {
-                    x++;
-                    continue;
-                }
-                int x1 = x;
-                while (x < ink.width && bare(x)) x++;
-                strokes.push_back({x1, x});
-            }
-            // From the right, so that the letters before a stroke keep their
-            // places while it is put right.
-            for (auto stroke = strokes.rbegin(); stroke != strokes.rend(); ++stroke) {
-                float length = static_cast<float>(stroke->x2 - stroke->x1);
-                if (length < 0.5f * cell) continue;
-                // A stroke that goes on under the letters either side of it
-                // is an underline, seen where a space is: under the columns
-                // of the next cell each way that have a letter in them.
-                int centre = (stroke->x1 + stroke->x2) / 2, row = below;
-                for (int y = below; y < ink.height; y++)
-                    if (at(centre, y) > at(centre, row)) row = y;
-                int lettered = 0, underlined = 0;
-                for (int x = stroke->x1 - static_cast<int>(cell); x < stroke->x2 + static_cast<int>(cell); x++) {
-                    if (x >= stroke->x1 && x < stroke->x2) continue;
-                    bool letter = false;
-                    for (int y = 0; y < below && !letter; y++) letter = at(x, y) >= 128;
-                    lettered += letter;
-                    underlined += letter && at(x, row) >= 64;
-                }
-                if (underlined * 2 > lettered) continue;
-                // What was read along it makes way, unless that is a letter.
-                size_t first = letters.size(), last = 0;
-                bool marks = true;
-                for (size_t i = 0; i < letters.size(); i++) {
-                    float m = letters[i].middle;
-                    if (m < static_cast<float>(stroke->x1) - 0.3f * cell || m >= static_cast<float>(stroke->x2) + 0.3f * cell) continue;
-                    // Not a neighbour with ink of its own beside the stroke,
-                    // put a little out of its place.
-                    if (shapes[i].known && (shapes[i].x2 <= stroke->x1 || shapes[i].x1 >= stroke->x2)) continue;
-                    marks = marks && !is_letter(letters[i].text) && !is_digit(letters[i].text);
-                    first = std::min(first, i);
-                    last = i + 1;
-                }
-                if (!marks) continue;
-                if (first > last) {
-                    first = 0;
-                    while (first < letters.size() && letters[first].middle < static_cast<float>(stroke->x1)) first++;
-                    last = first;
-                }
-                int underscores = std::max(1, static_cast<int>(std::lround(length / cell)));
-                letters.erase(letters.begin() + static_cast<long>(first), letters.begin() + static_cast<long>(last));
-                shapes.erase(shapes.begin() + static_cast<long>(first), shapes.begin() + static_cast<long>(last));
-                for (int k = 0; k < underscores; k++) {
-                    letters.insert(letters.begin() + static_cast<long>(first) + k, {"_", 1, static_cast<float>(stroke->x1) + (k + 0.5f) * length / underscores});
-                    shapes.insert(shapes.begin() + static_cast<long>(first) + k, Shape{});
-                }
-            }
+            last = first + 1;
         }
     }
 
-    // Letters a whole cell apart with nothing read between them.
-    std::vector<Letter> spaced;
-    for (size_t i = 0; i < letters.size(); i++) {
-        if (monospaced && i > 0 && letters[i].text != " " && letters[i - 1].text != " " && shapes[i].known && shapes[i - 1].known
-            && static_cast<float>(shapes[i].x1 - shapes[i - 1].x2) >= 0.93f * cell)
-            spaced.push_back({" ", 1, (shapes[i].x1 + shapes[i - 1].x2) / 2.0f});
-        spaced.push_back(letters[i]);
+    // Whether the word at i is apart from the one before it, on a ground of its
+    // own: a label may be in smaller letters than the title it follows.
+    bool stands_apart(size_t i) const {
+        if (monospaced || i < 2 || text(i - 1) != " " || !shape(i).known || !shape(i - 2).known) return false;
+        return std::any_of(ink.seams.begin(), ink.seams.end(), [&](int x) { return x > shape(i - 2).x2 - 2 && x < shape(i).x1 + 2; });
     }
 
-    // One space between words, and none at either end.
-    std::vector<Letter> tidy;
-    for (const Letter& letter : spaced) {
-        if (letter.text == " " && (tidy.empty() || tidy.back().text == " ")) continue;
-        tidy.push_back(letter);
+    // One shape at two sizes: as tall as a capital, or as a small letter.
+    void set_sizes(size_t first, size_t last) {
+        const std::string smalls = "cosuvwxz", talls = "COSUVWXZ";
+        const Heights by = heights_of(first, last);
+        for (size_t i = first; i < last && by.known; i++) {
+            if (!shape(i).known || text(i).size() != 1) continue;
+            const float h = by.bottom - static_cast<float>(shape(i).y1), between = (by.tall + by.small) / 2, clear = 0.15f * (by.tall - by.small);
+            const size_t as_small = smalls.find(text(i)[0]), as_tall = talls.find(text(i)[0]);
+            // (In a proportional font it is seldom a capital without a thought
+            // of that.)
+            const Letter& letter = signs[i].letter;
+            if (as_small != std::string::npos && h > between + clear && (monospaced || (letter.other_confidence >= 0.0001f && letter.other == std::string(1, talls[as_small])))) set(i, std::string(1, talls[as_small]));
+            if (as_tall != std::string::npos && h < between - clear) set(i, std::string(1, smalls[as_tall]));
+            // ...unless it is among digits: some fonts' figures are no taller
+            // than their small letters.
+            if (text(i) == "0" && h < between - clear && !is_digit(text(i - 1)) && !is_digit(text(i + 1))) set(i, "o");
+        }
     }
-    if (!tidy.empty() && tidy.back().text == " ") tidy.pop_back();
-    return tidy;
+
+    // How tall a letter stands on its line, to a fraction of a pixel: the edge
+    // of a stroke lies as far into the pixel as that is inked.
+    float stands(size_t i) const {
+        const Shape& s = shape(i);
+        int edge = 0, over = 0;
+        for (int x = s.x1; x < s.x2; x++) {
+            edge = std::max(edge, at(x, s.y1));
+            over = std::max(over, at(x, s.y1 - 1));
+        }
+        return heights.bottom - static_cast<float>(s.y1) - 1 + static_cast<float>(edge + over) / 255;
+    }
+
+    // Whether a letter has a foot on that side of its stem.
+    bool has_foot(size_t i, int side) const {
+        const Shape& s = shape(i);
+        for (int x = side < 0 ? s.x1 : s.x2 - 1; s.known && x >= s.x1 && x < s.x2 && at(x, (s.y1 + s.y2) / 2) < 100; x -= side)
+            if (at(x, s.y2 - 1) >= 100) return true;
+        return false;
+    }
+
+    // In most fonts an l has a foot to the right and none to the left, as
+    // neither a 1 nor an I has. Where it stands on a slab, it is often read as
+    // a 1, if seldom without a thought of the l.
+    void tell_l_by_its_tail() {
+        const std::string twin = monospaced ? "1" : "I";
+        auto tailed = [&](size_t i) { return has_foot(i, 1) && !has_foot(i, -1); };
+        bool tails = false;
+        for (size_t i = 0; i < signs.size(); i++) {
+            if ((text(i) != "l" && text(i) != twin) || !tailed(i)) continue;
+            set(i, "l");
+            tails = true;
+        }
+        for (size_t i = 0; i < signs.size(); i++) {
+            const Letter& letter = signs[i].letter;
+            if (tails && text(i) == "l" && letter.other == twin && letter.other_confidence >= 0.002f && shape(i).known && !tailed(i)) set(i, twin);
+            if (!tails && text(i) == "1" && letter.other == "l" && letter.other_confidence >= 0.05f && monospaced) set(i, "l");
+        }
+    }
+
+    // An l and a capital I are one stroke in many a proportional font, but in
+    // most of those the l stands as tall as b, d, h and k do, which is a little
+    // more than the capitals.
+    void tell_l_from_I(size_t first, size_t last) {
+        std::vector<float> ascenders, capitals;
+        for (size_t i = first; i < last; i++) {
+            if (shape(i).known && among(text(i), "bdhk")) ascenders.push_back(stands(i));
+            if (shape(i).known && among(text(i), "BDEFHKLMNPRTUVWXYZ")) capitals.push_back(stands(i));
+        }
+        if (ascenders.empty() || capitals.empty()) return;
+        const float ascender = median(ascenders), capital = median(capitals), apart = ascender - capital;
+        if (apart < std::max(0.45f, 0.025f * capital)) return;
+        for (size_t i = first; i < last; i++) {
+            if (!among(text(i), "lI") || !shape(i).known) continue;
+            const float to_ascender = std::fabs(stands(i) - ascender), to_capital = std::fabs(stands(i) - capital);
+            if (std::min(to_ascender, to_capital) <= apart / 2) set(i, to_ascender < to_capital ? "l" : "I");
+        }
+    }
+
+    // How inked the middle of a letter is: the most ink half way up it, between
+    // its strokes; or -1 where it is too narrow to tell.
+    float middle_ink(size_t i) const {
+        const Shape& s = shape(i);
+        const float w = static_cast<float>(s.x2 - s.x1), h = static_cast<float>(s.y2 - s.y1);
+        const int in = static_cast<int>(std::lround(0.36f * w)), down = static_cast<int>(0.38f * h);
+        if (!s.known || w < 4) return -1;
+        int most = 0;
+        for (int y = s.y1 + down; y < s.y2 - down; y++)
+            for (int x = s.x1 + in; x < s.x2 - in; x++) most = std::max(most, at(x, y));
+        return static_cast<float>(most) / 255;
+    }
+    bool hollow(size_t i) const { return text(i) == "0" && middle_ink(i) >= 0 && middle_ink(i) < 0.2f; }
+
+    // Whether a hollow zero is not one by the word it is in: it is before a
+    // letter, in a word with no digit in it: not 100, nor E0308, nor the eth0
+    // of a font that leaves its zeros empty, nor 0xf.
+    bool is_no_number(size_t i) const {
+        size_t first = i, last = i;
+        while (first > 0 && plain(first - 1)) first--;
+        while (plain(last + 1)) last++;
+        for (size_t k = first; k <= last; k++)
+            if (is_digit(text(k)) && !hollow(k)) return false;
+        const bool prefix = among(text(i + 1), "xXbo") && (hollow(i + 2) || among(text(i + 2), "abcdefABCDEF"));
+        return is_letter(text(i + 1)) && !prefix;
+    }
+
+    // Zeros and capital Os, by their middles: fonts for code put a dot or a
+    // slash in the zeros, where the line or another in its font shows one.
+    void tell_zeros() {
+        bool marked = false;
+        for (size_t i = 0; i < signs.size(); i++) {
+            const bool small = heights.known && heights.bottom - static_cast<float>(shape(i).y1) < (heights.tall + heights.small) / 2;
+            if (!among(text(i), "0Oo") || middle_ink(i) < 0.7f || small) continue;
+            set(i, "0");
+            marked = true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(fonts.mutex);
+            if (marked) fonts.marked.push_back(cell);
+            else marked = std::any_of(fonts.marked.begin(), fonts.marked.end(), [&](float width) { return std::fabs(width - cell) <= 0.025f * cell; });
+        }
+        for (size_t i = 0; i < signs.size(); i++) {
+            if (!hollow(i)) continue;
+            if (marked || is_no_number(i)) set(i, "O");
+            else in_doubt = true;
+        }
+    }
+
+    // An underscore in underlined text lies on the line under it, and is read
+    // as a space, if with a thought of the underscore. (And the line makes a
+    // ">" read as a "≥".)
+    void find_underscores_in_an_underline() {
+        for (size_t i = 1; i < signs.size(); i++) {
+            const bool underlined = std::any_of(ink.rules.begin(), ink.rules.end(), [&](const Rect& rule) { return static_cast<float>(rule.x1) < middle(i) && static_cast<float>(rule.x2) > middle(i); });
+            if (!underlined) continue;
+            if (text(i) == "≥") set(i, ">");
+            const Letter& letter = signs[i].letter;
+            if (letter.text != " " || letter.other != "_" || letter.other_confidence < 0.0003f || !plain(i - 1) || !plain(i + 1) || !shape(i - 1).known || !shape(i + 1).known) continue;
+            const float gap = static_cast<float>(shape(i + 1).x1 - shape(i - 1).x2) / heights.tall;
+            if (gap >= 0.68f && gap <= 1.1f) set(i, "_");
+        }
+    }
+
+    // A space is an empty cell, in a monospaced line. In others a gap is one
+    // that was passed over beside a mark, or between letters if it is a wide one:
+    // in small type a letter may be paired with the ink beside its own.
+    void set_spaces() {
+        for (size_t i = signs.size(); i-- > 1 && (monospaced || heights.known);) {
+            const bool read = text(i) == " ";
+            const size_t after = read ? i + 1 : i;
+            if (after >= signs.size() || text(i - 1) == " " || !shape(i - 1).known || !shape(after).known) continue;
+            const float gap = static_cast<float>(shape(after).x1 - shape(i - 1).x2);
+            const bool scheme = text(i - 1) == ":" && text(after) == "/" && text(after + 1) == "/";
+            const bool is_one = monospaced ? middle(after) - middle(i - 1) > 1.5f * cell && (read || gap >= 0.75f * cell)
+                : read || (!scheme && gap >= (is_letter(text(i - 1)) && is_letter(text(after)) ? 0.9f : 0.6f) * heights.tall);
+            if (read && !is_one) signs.erase(signs.begin() + static_cast<long>(i));
+            if (!read && is_one) signs.insert(signs.begin() + static_cast<long>(i), {{" ", 1, static_cast<float>(shape(i - 1).x2) + gap / 2}, Shape{}});
+        }
+    }
+};
+
+}  // namespace
+
+std::vector<Letter> proofread(const std::vector<Letter>& letters, const Ink& ink, Fonts& fonts, bool& in_doubt) {
+    in_doubt = false;
+    if (!ink.legible || letters.empty()) return letters;
+    Proof line(letters, ink, fonts);
+    std::vector<Letter> read = line.read();
+    in_doubt = line.in_doubt;
+    return read;
 }
 
 Queue::Queue(std::vector<int> costs, int fast) : costs(std::move(costs)), front(0), left(0), fast(fast) {
@@ -1048,7 +1288,21 @@ std::vector<Box> join_boxes(std::vector<Box> boxes) {
                 joined = true;
             }
     }
-    return boxes;
+    // Each a little wider: the detector sees a line's letters, and may stop
+    // short of a quote or a dot at an end of it. But no further than half way
+    // to the box beside it.
+    std::vector<Box> wide = boxes;
+    for (size_t i = 0; i < boxes.size(); i++) {
+        const Box& box = boxes[i];
+        wide[i].x1 -= 0.35f * (box.y2 - box.y1);
+        wide[i].x2 += 0.35f * (box.y2 - box.y1);
+        for (const Box& other : boxes) {
+            if (std::min(box.y2, other.y2) - std::max(box.y1, other.y1) < 0.3f * std::min(box.y2 - box.y1, other.y2 - other.y1)) continue;
+            if (other.x1 > box.x1) wide[i].x2 = std::min(wide[i].x2, std::max((box.x2 + other.x1) / 2, box.x2));
+            if (other.x1 < box.x1) wide[i].x1 = std::max(wide[i].x1, std::min((other.x2 + box.x1) / 2, box.x1));
+        }
+    }
+    return wide;
 }
 
 std::vector<Glyph> read_glyphs(const float* output, int steps, int classes) {
@@ -1058,11 +1312,17 @@ std::vector<Glyph> read_glyphs(const float* output, int steps, int classes) {
         const float* row = output + static_cast<size_t>(t) * classes;
         int best = static_cast<int>(std::max_element(row, row + classes) - row);
         if (best != 0) {
-            if (best == previous) {
-                glyphs.back().last = t;
-                glyphs.back().confidence = std::max(glyphs.back().confidence, row[best]);
-            } else {
-                glyphs.push_back({best, row[best], t, t});
+            if (best != previous) glyphs.push_back({best, 0, t, t});
+            Glyph& glyph = glyphs.back();
+            glyph.last = t;
+            if (row[best] > glyph.confidence) {
+                // The likeliest but for it and the blank.
+                int other = best == 1 ? 2 : 1;
+                for (int c = other + 1; c < classes; c++)
+                    if (c != best && row[c] > row[other]) other = c;
+                glyph.confidence = row[best];
+                glyph.other = other < classes ? other : 0;
+                glyph.other_confidence = other < classes ? row[other] : 0;
             }
         }
         previous = best;

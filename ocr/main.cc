@@ -102,7 +102,8 @@ Options parse(int argc, char** argv) {
         else if (!arg.empty() && arg[0] == '-' && arg != "-") usage(("no such option: " + arg).c_str());
         else options.image = arg;
     }
-    if (!(options.scale > 0)) usage("--scale takes a number above 0");
+    // (No output's is near either end; the detector would run out of memory.)
+    if (!(options.scale >= 0.1 && options.scale <= 100)) usage("--scale takes a number from 0.1 to 100");
     return options;
 }
 
@@ -276,6 +277,8 @@ struct Line {
     int reach = 0;
     std::vector<std::vector<Letter>> pieces;
     std::atomic<int> unread{0};
+    std::vector<Letter> letters;
+    bool in_doubt = false;
     std::vector<Word> words;
 };
 
@@ -308,9 +311,10 @@ std::vector<Letter> recognise(Model& recogniser, const std::vector<std::string>&
     double step = static_cast<double>(padded) / steps * w / width;
     std::vector<Letter> letters;
     for (const Glyph& g : read_glyphs(output.GetTensorData<float>(), steps, classes)) {
-        double middle = (g.first + g.last + 1) / 2.0 * step;
+        // (The recogniser is late with a letter, by 0.3 of a step on the whole.)
+        double middle = ((g.first + g.last + 1) / 2.0 - 0.3) * step;
         // Not what it made of the grey a short piece is padded with.
-        if (middle < w) letters.push_back({characters[g.index], g.confidence, static_cast<float>(piece.x1 + middle)});
+        if (middle < w) letters.push_back({characters[g.index], g.confidence, static_cast<float>(piece.x1 + middle), characters[g.other], g.other_confidence});
     }
     return letters;
 }
@@ -456,6 +460,17 @@ int main(int argc, char** argv) {
                 done[i] = 1;
                 lines_done++;
             }
+        Fonts fonts;
+        auto put_together = [&](Line& line) {
+            line.words = words_of(proofread(line.letters, line.ink, fonts, line.in_doubt), line.ink);
+            for (Word& word : line.words) {
+                // Logical pixels from here on.
+                word.x = static_cast<float>((line.box.x1 + word.x) / options.scale);
+                word.y = static_cast<float>((line.box.y1 + word.y) / options.scale);
+                word.w = static_cast<float>(word.w / options.scale);
+                word.h = static_cast<float>(word.h / options.scale);
+            }
+        };
         std::vector<std::thread> workers;
         int count = std::min<int>(processor.count, static_cast<int>(pieces.size()));
         for (int t = 0; t < count; t++) {
@@ -490,14 +505,8 @@ int main(int argc, char** argv) {
                     }
                     if (--line.unread > 0) continue;
                     // The last piece of its line: the line is read.
-                    line.words = words_of(proofread(join_pieces(line.pieces, line.cuts, line.reach), line.ink), line.ink);
-                    for (Word& word : line.words) {
-                        // Logical pixels from here on.
-                        word.x = static_cast<float>((line.box.x1 + word.x) / options.scale);
-                        word.y = static_cast<float>((line.box.y1 + word.y) / options.scale);
-                        word.w = static_cast<float>(word.w / options.scale);
-                        word.h = static_cast<float>(word.h / options.scale);
-                    }
+                    line.letters = join_pieces(line.pieces, line.cuts, line.reach);
+                    put_together(line);
                     std::lock_guard<std::mutex> lock(mutex);
                     done[piece.line] = 1;
                     lines_done++;
@@ -518,11 +527,14 @@ int main(int argc, char** argv) {
                 all = lines_done == lines.size();
                 if (!all && Clock::now() - last_flush < std::chrono::milliseconds(FLUSH_EVERY)) continue;
             }
+            // Those in doubt had to wait for all the others.
+            for (Line& line : lines)
+                if (all && line.in_doubt) put_together(line);
             std::vector<std::vector<Word>> out;
             for (size_t r = 0; r < rows.size(); r++) {
                 if (written[r]) continue;
                 bool complete = true;
-                for (int i : rows[r]) complete = complete && done[i];
+                for (int i : rows[r]) complete = complete && done[i] && (all || !lines[i].in_doubt);
                 if (!complete) continue;
                 written[r] = 1;
                 rows_written++;

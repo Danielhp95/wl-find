@@ -223,6 +223,21 @@ Image painted(int width, int height, Patch ground, std::vector<Patch> patches) {
 
 Patch shade(int v) { return {0, 0, 0, 0, v, v, v}; }
 
+// Letters 10 apart from column `x1` to `x2`, on rows 6 to 14.
+std::vector<Patch> letters_on(int x1, int x2, Patch ink) {
+    std::vector<Patch> letters;
+    for (int x = x1 + 2; x + 8 <= x2; x += 10) {
+        letters.push_back({x, 6, x + 2, 14, ink.r, ink.g, ink.b});
+        letters.push_back({x, 6, x + 6, 8, ink.r, ink.g, ink.b});
+    }
+    return letters;
+}
+
+std::vector<Patch> operator+(std::vector<Patch> a, const std::vector<Patch>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
 int ink_at(const Ink& ink, int x, int y) { return ink.data[static_cast<size_t>(y) * ink.width + x]; }
 
 TEST(ink_is_what_differs_from_the_ground_dark_on_light) {
@@ -356,6 +371,60 @@ TEST(ink_of_a_stroke_no_longer_than_the_box_is_tall_is_a_letters) {
     EXPECT_EQ(ink.top, 3);
 }
 
+TEST(a_label_in_a_line_is_ground_for_what_is_written_on_it) {
+    // Two of them, a few pixels apart, with the page above and below them; the
+    // writing on the second is dim.
+    std::vector<Patch> labels = {{60, 2, 110, 18, 200, 30, 40}, {114, 2, 164, 18, 20, 120, 60}};
+    Image image = painted(220, 20, shade(250), labels + letters_on(0, 60, shade(30)) + letters_on(64, 108, shade(255)) + letters_on(118, 162, {0, 0, 0, 0, 90, 160, 120}) + letters_on(168, 218, shade(30)));
+    Ink ink = ink_of(image, {0, 0, 220, 20});
+    for (int x : {2, 42, 66, 96, 120, 150, 170, 200}) EXPECT_EQ(ink_at(ink, x, 10), 255);
+    for (int x : {0, 50, 61, 64, 74, 106, 112, 116, 128, 160, 166, 208}) EXPECT_EQ(ink_at(ink, x, 10), 0);
+    EXPECT_EQ(ink.top, 6);
+    EXPECT_EQ(ink.bottom, 14);
+    EXPECT_EQ(ink.seams.size(), 4u);
+}
+
+TEST(the_round_ends_of_a_label_are_no_ink) {
+    // Its corners cut, and smoothed: half the label, half the page.
+    std::vector<Patch> label = {{44, 2, 86, 18, 90, 30, 230}};
+    const int rows[] = {7, 5, 3, 2};
+    for (int k = 0; k < 4; k++)
+        for (int x : {40 + k, 89 - k}) {
+            label.push_back({x, rows[k] - 1, x + 1, 21 - rows[k], 170, 140, 240});
+            label.push_back({x, rows[k], x + 1, 20 - rows[k], 90, 30, 230});
+        }
+    Ink ink = ink_of(painted(130, 20, shade(250), label + letters_on(46, 86, shade(255))), {0, 0, 130, 20});
+    EXPECT_EQ(ink_columns(ink).size(), 4u);
+}
+
+TEST(a_shade_only_a_little_off_the_ground_is_no_ground_of_its_own) {
+    // The line the cursor is on, half way along it.
+    std::vector<Patch> tint = {{100, 0, 200, 20, 42, 42, 42}};
+    Ink ink = ink_of(painted(200, 20, shade(30), tint + letters_on(0, 200, shade(220))), {0, 0, 200, 20});
+    for (int x : {2, 52, 102, 152}) EXPECT_EQ(ink_at(ink, x, 10), 255);
+    EXPECT_EQ(ink.seams.size(), 0u);
+}
+
+TEST(ink_of_a_long_arrow_through_the_middle_of_a_line_is_no_rule) {
+    // "-->" as one arrow, longer than its box is tall.
+    Image arrow = painted(160, 40, shade(240), {{10, 19, 66, 21, 40, 40, 40}, {60, 14, 63, 26, 40, 40, 40}, {80, 10, 95, 28, 40, 40, 40}});
+    EXPECT_EQ(ink_at(ink_of(arrow, {0, 0, 160, 40}), 30, 19), 255);
+    // A line through all of the text is one.
+    Image struck = painted(160, 40, shade(240), {{10, 19, 150, 21, 40, 40, 40}, {20, 10, 35, 28, 40, 40, 40}, {80, 10, 95, 28, 40, 40, 40}});
+    EXPECT_EQ(ink_at(ink_of(struck, {0, 0, 160, 40}), 60, 19), 64);
+}
+
+TEST(what_is_left_of_a_rule_beside_a_letter_that_hangs_through_it_is_wiped_too) {
+    // An underline from 10 to 104, broken where a "g" hangs down through it;
+    // the bit of it after the g is no longer than a letter is wide.
+    Ink ink = ink_of(painted(120, 40, shade(240), {{10, 10, 30, 28, 40, 40, 40}, {40, 10, 60, 28, 40, 40, 40}, {10, 32, 78, 34, 40, 40, 40},
+        {80, 14, 90, 36, 40, 40, 40}, {92, 32, 104, 34, 40, 40, 40}}), {0, 0, 120, 40});
+    EXPECT_EQ(ink_at(ink, 98, 33), 64);
+    EXPECT_EQ(ink_at(ink, 85, 32), 255);
+    EXPECT_EQ(ink.rules.size(), 1u);
+    if (ink.rules.size() == 1) EXPECT_EQ(ink.rules[0].x2, 104);
+}
+
 // ---- ink_columns
 
 // Ink with rectangles of one strength each on it.
@@ -364,11 +433,15 @@ struct Dab {
     int ink;
 };
 
-Ink ink_with(int width, int height, std::vector<Dab> dabs) {
-    Ink ink{width, height, std::vector<uint8_t>(static_cast<size_t>(width) * height, 0), true};
+void draw(Ink& ink, const std::vector<Dab>& dabs) {
     for (const Dab& d : dabs)
         for (int y = d.y1; y < d.y2; y++)
-            for (int x = d.x1; x < d.x2; x++) ink.data[static_cast<size_t>(y) * width + x] = static_cast<uint8_t>(d.ink);
+            for (int x = d.x1; x < d.x2; x++) ink.data[static_cast<size_t>(y) * ink.width + x] = static_cast<uint8_t>(d.ink);
+}
+
+Ink ink_with(int width, int height, std::vector<Dab> dabs) {
+    Ink ink{width, height, std::vector<uint8_t>(static_cast<size_t>(width) * height, 0), true};
+    draw(ink, dabs);
     return ink;
 }
 
@@ -586,81 +659,6 @@ TEST(words_of_no_letters_are_none) {
     EXPECT_EQ(words_of({{" ", 1, 5}}, ink_with(10, 10, {})).size(), 0u);
 }
 
-// ---- shapes_of
-
-std::string shapes_as_text(const std::vector<Shape>& shapes) {
-    std::ostringstream out;
-    for (const Shape& s : shapes) {
-        if (s.known) out << s.x1 << "," << s.y1 << "-" << s.x2 << "," << s.y2 << " ";
-        else out << "? ";
-    }
-    return out.str();
-}
-
-TEST(a_letters_shape_is_the_box_of_its_ink) {
-    // A tall letter, a short one and a tall one, and a space after them.
-    Ink ink = ink_with(60, 20, {{10, 4, 18, 16, 255}, {20, 8, 28, 16, 255}, {30, 4, 38, 16, 255}});
-    auto shapes = shapes_of({{"d", 1, 14}, {"a", 1, 25}, {"b", 1, 33}, {" ", 1, 44}}, ink);
-    EXPECT_EQ(shapes_as_text(shapes), std::string("10,4-18,16 20,8-28,16 30,4-38,16 ? "));
-}
-
-TEST(a_letter_in_two_parts_is_one_shape) {
-    // An "i": its dot over its stem, and a letter either side.
-    Ink ink = ink_with(60, 20, {{10, 8, 18, 16, 255}, {22, 8, 24, 16, 255}, {22, 4, 24, 6, 255}, {28, 8, 36, 16, 255}});
-    auto shapes = shapes_of({{"a", 1, 14}, {"i", 1, 23}, {"n", 1, 32}}, ink);
-    EXPECT_EQ(shapes_as_text(shapes), std::string("10,8-18,16 22,4-24,16 28,8-36,16 "));
-}
-
-TEST(letters_that_touch_have_no_shape_of_their_own) {
-    // Two letters in one blob, and a third clear of them.
-    Ink ink = ink_with(60, 20, {{10, 8, 28, 16, 255}, {32, 8, 40, 16, 255}});
-    auto shapes = shapes_of({{"r", 1, 14}, {"n", 1, 24}, {"a", 1, 36}}, ink);
-    EXPECT_EQ(shapes_as_text(shapes), std::string("? ? 32,8-40,16 "));
-}
-
-TEST(ink_that_no_letter_was_read_at_is_no_letters) {
-    // An icon before the text, further from the first letter than letters
-    // are from each other.
-    Ink ink = ink_with(80, 20, {{0, 4, 8, 16, 255}, {30, 8, 38, 16, 255}, {40, 8, 48, 16, 255}});
-    auto shapes = shapes_of({{"a", 1, 34}, {"b", 1, 44}}, ink);
-    EXPECT_EQ(shapes_as_text(shapes), std::string("30,8-38,16 40,8-48,16 "));
-}
-
-TEST(a_letter_read_where_there_is_no_ink_has_no_shape) {
-    Ink ink = ink_with(80, 20, {{10, 8, 18, 16, 255}, {20, 8, 28, 16, 255}});
-    auto shapes = shapes_of({{"a", 1, 14}, {"b", 1, 24}, {"c", 1, 60}}, ink);
-    EXPECT_EQ(shapes_as_text(shapes), std::string("10,8-18,16 20,8-28,16 ? "));
-    Ink blank = ink_with(80, 20, {});
-    blank.legible = false;
-    EXPECT_EQ(shapes_as_text(shapes_of({{"a", 1, 14}}, blank)), std::string("? "));
-}
-
-// A ring 10 wide and 12 tall at `x`, its stroke 2 thick: the letter O.
-std::vector<Dab> ring(int x) {
-    return {{x, 4, x + 10, 6, 255}, {x, 14, x + 10, 16, 255}, {x, 4, x + 2, 16, 255}, {x + 8, 4, x + 10, 16, 255}};
-}
-
-TEST(the_middle_of_a_hollow_letter_is_empty_and_of_a_dotted_zero_inked) {
-    std::vector<Dab> dabs = ring(10);
-    for (const Dab& d : ring(30)) dabs.push_back(d);
-    // The dot of the zero.
-    dabs.push_back({34, 9, 36, 11, 255});
-    Ink ink = ink_with(60, 20, dabs);
-    auto shapes = shapes_of({{"O", 1, 15}, {"0", 1, 35}}, ink);
-    EXPECT_EQ(shapes_as_text(shapes), std::string("10,4-20,16 30,4-40,16 "));
-    if (shapes.size() != 2) return;
-    EXPECT_NEAR(shapes[0].middle, 0, 1e-6);
-    EXPECT_NEAR(shapes[1].middle, 1, 1e-6);
-}
-
-TEST(a_letter_with_no_hollow_has_no_middle) {
-    // A solid stem, as of an l.
-    Ink ink = ink_with(60, 20, {{10, 4, 13, 16, 255}});
-    auto shapes = shapes_of({{"l", 1, 11}}, ink);
-    EXPECT_EQ(shapes.size(), 1u);
-    if (shapes.size() == 1) EXPECT_NEAR(shapes[0].middle, -1, 1e-6);
-}
-
 // ---- proofread
 
 // A line as typed in a monospaced font and as read: a cell every 12 pixels,
@@ -671,8 +669,9 @@ TEST(a_letter_with_no_hollow_has_no_middle) {
 // that slants down from the left and '\'' an upright one, 'f' a faint mark
 // there, 'B' a block the whole height of the box, '_' a stroke under the
 // whole cell, below the letters, and 'n' one no wider than a letter, 'u' a
-// small letter with a stroke under it, and '.' nothing. In `read`, '=' is an
-// underscore read there.
+// small letter with a stroke under it, '-' a stroke across the whole cell, '1'
+// and 'l' a stem with a foot on either side and to the right only, and '.'
+// nothing. In `read`, '=' is an underscore read there.
 struct Typed {
     Ink ink;
     std::vector<Letter> letters;
@@ -698,15 +697,22 @@ Typed typed(const std::string& read, const std::string& drawn) {
                 ring(4);
                 dabs.push_back({x + 3, 9, x + 5, 11, 255});
                 break;
+            case '1':
+            case 'l':
+                dabs.push_back({x, 4, x + 5, 6, 255});
+                dabs.push_back({x + 3, 4, x + 5, 16, 255});
+                dabs.push_back({drawn[i] == 'l' ? x + 3 : x, 14, x + 8, 16, 255});
+                break;
             case '|': dabs.push_back({x + 3, 1, x + 5, 20, 255}); break;
             case '`':
-                for (int k = 0; k < 4; k++) dabs.push_back({x + 1 + k, 3 + k, x + 3 + k, 4 + k, 255});
+                for (int k = 0; k < 4; k++) dabs.push_back({x + 2 + k, 3 + k, x + 3 + k, 4 + k, 255});
                 break;
             case '\'': dabs.push_back({x + 3, 3, x + 5, 7, 255}); break;
             case 'f': dabs.push_back({x + 3, 3, x + 5, 7, 100}); break;
             case 'B': dabs.push_back({x, 0, x + 8, 22, 255}); break;
             case '_': dabs.push_back({x - 2, 17, x + 10, 19, 255}); break;
             case 'n': dabs.push_back({x, 17, x + 8, 19, 255}); break;
+            case '-': dabs.push_back({x - 2, 10, x + 10, 12, 255}); break;
             case 'u':
                 dabs.push_back({x, 8, x + 8, 16, 255});
                 dabs.push_back({x - 2, 17, x + 10, 19, 255});
@@ -721,21 +727,33 @@ Typed typed(const std::string& read, const std::string& drawn) {
     return line;
 }
 
+std::string proofread_as_text(const std::vector<Letter>& letters, const Ink& ink) {
+    Fonts fonts;
+    bool in_doubt;
+    return letters_as_text(proofread(letters, ink, fonts, in_doubt));
+}
+
 std::string proofread_as_text(const std::string& read, const std::string& drawn) {
     Typed line = typed(read, drawn);
-    return letters_as_text(proofread(line.letters, line.ink));
+    return proofread_as_text(line.letters, line.ink);
 }
 
 TEST(a_letter_as_tall_as_the_capitals_is_a_capital) {
-    // "a" is a small letter and "b" as tall as a capital; the "s" read after
-    // them is as tall as the "b".
-    EXPECT_EQ(proofread_as_text("abs", "sTT"), std::string("abS"));
-    EXPECT_EQ(proofread_as_text("abcosuvwxz", "sTTTTTTTTT"), std::string("abCOSUVWXZ"));
+    EXPECT_EQ(proofread_as_text("abcdefghs", "sTsTsTsTT"), std::string("abcdefghS"));
+    EXPECT_EQ(proofread_as_text("abcdefghcosuvwxz", "sTsTsTsTTOTTTTTT"), std::string("abcdefghCOSUVWXZ"));
 }
 
 TEST(a_capital_no_taller_than_the_small_letters_is_a_small_one) {
     EXPECT_EQ(proofread_as_text("abS", "sTs"), std::string("abs"));
     EXPECT_EQ(proofread_as_text("abCOSUVWXZ", "sTssssssss"), std::string("abcosuvwxz"));
+}
+
+TEST(in_small_type_a_letter_and_its_capital_are_not_told_apart_by_height) {
+    // "DbaV", the capitals 8 pixels tall, and the top of the V too faint.
+    Ink ink = ink_with(34, 16, {{2, 4, 8, 12, 255}, {10, 4, 15, 12, 255}, {17, 6, 22, 12, 255}, {24, 6, 30, 12, 255}});
+    ink.top = 4;
+    ink.bottom = 12;
+    EXPECT_EQ(proofread_as_text({{"D", 1, 5}, {"b", 1, 12.5f}, {"a", 1, 19.5f}, {"V", 1, 27}}, ink), std::string("DbaV"));
 }
 
 TEST(a_letter_and_its_capital_of_two_shapes_are_told_apart_by_the_recogniser) {
@@ -760,13 +778,13 @@ TEST(with_nothing_to_measure_it_against_a_letter_stays_as_read) {
 TEST(with_only_capitals_to_measure_against_small_letters_are_three_quarters_as_tall) {
     // "B" is 12 tall. An "s" 8 tall is a small letter, and one 12 tall a
     // capital.
-    EXPECT_EQ(proofread_as_text("BS", "Ts"), std::string("Bs"));
-    EXPECT_EQ(proofread_as_text("Bs", "TT"), std::string("BS"));
+    EXPECT_EQ(proofread_as_text("BDEFGHS", "TTTTTTs"), std::string("BDEFGHs"));
+    EXPECT_EQ(proofread_as_text("BDEFGHs", "TTTTTTT"), std::string("BDEFGHS"));
 }
 
 TEST(with_only_small_letters_to_measure_against_capitals_are_a_third_taller) {
-    EXPECT_EQ(proofread_as_text("as", "sT"), std::string("aS"));
-    EXPECT_EQ(proofread_as_text("aS", "ss"), std::string("as"));
+    EXPECT_EQ(proofread_as_text("aegmnas", "ssssssT"), std::string("aegmnaS"));
+    EXPECT_EQ(proofread_as_text("aegmnaS", "sssssss"), std::string("aegmnas"));
 }
 
 TEST(a_letter_that_touches_the_next_stays_as_read) {
@@ -775,12 +793,28 @@ TEST(a_letter_that_touches_the_next_stays_as_read) {
     ink.top = 4;
     ink.bottom = 16;
     std::vector<Letter> letters = {{"a", 1, 6}, {"b", 1, 18}, {"s", 1, 31}, {"s", 1, 41}};
-    EXPECT_EQ(letters_as_text(proofread(letters, ink)), std::string("abss"));
+    EXPECT_EQ(proofread_as_text(letters, ink), std::string("abss"));
 }
 
 TEST(in_a_monospaced_line_a_zero_with_an_empty_middle_before_a_letter_is_an_O) {
     EXPECT_EQ(proofread_as_text("abcdefghnix0s", "sTsTsTsTsssOs"), std::string("abcdefghnixOs"));
     EXPECT_EQ(proofread_as_text("abcdefgh 0cr", "sTsTsTsT.Oss"), std::string("abcdefgh Ocr"));
+}
+
+TEST(a_zero_of_four_pixels_may_have_an_empty_middle) {
+    const std::string read = "abcdefghnix0s";
+    std::vector<Dab> dabs;
+    std::vector<Letter> letters;
+    for (size_t i = 0; i < read.size(); i++) {
+        const int x = 6 * static_cast<int>(i) + 1, top = std::string("bdfh0").find(read[i]) == std::string::npos ? 7 : 5;
+        letters.push_back({read.substr(i, 1), 1, static_cast<float>(x + 2)});
+        if (read[i] != '0') dabs.push_back({x, top, x + 4, 12, 255});
+        else for (const Dab& side : {Dab{x, 5, x + 4, 6, 255}, Dab{x, 11, x + 4, 12, 255}, Dab{x, 5, x + 1, 12, 255}, Dab{x + 3, 5, x + 4, 12, 255}}) dabs.push_back(side);
+    }
+    Ink ink = ink_with(80, 16, dabs);
+    ink.top = 5;
+    ink.bottom = 12;
+    EXPECT_EQ(proofread_as_text(letters, ink), std::string("abcdefghnixOs"));
 }
 
 TEST(a_zero_with_an_empty_middle_at_the_end_of_a_word_stays_unless_the_line_marks_its_zeros) {
@@ -811,6 +845,10 @@ TEST(where_a_line_marks_its_zeros_an_empty_one_is_an_O_whatever_is_beside_it) {
 TEST(an_O_with_an_inked_middle_in_a_monospaced_line_is_a_zero) {
     EXPECT_EQ(proofread_as_text("abcdefgh1O", "sTsTsTsTT0"), std::string("abcdefgh10"));
     EXPECT_EQ(proofread_as_text("abcdefgh1o", "sTsTsTsTT0"), std::string("abcdefgh10"));
+    // In small type, that of an O is no longer clear of its strokes.
+    Typed line = typed("abcdefghnixOs", "sTsTsTsTsssOs");
+    draw(line.ink, {{137, 9, 139, 11, 150}});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("abcdefghnixOs"));
 }
 
 TEST(a_small_ring_is_an_o_whatever_it_was_read_as) {
@@ -818,7 +856,7 @@ TEST(a_small_ring_is_an_o_whatever_it_was_read_as) {
 }
 
 TEST(in_a_line_that_is_not_monospaced_a_zero_stays_as_read) {
-    // Letters 12, 16 and 20 apart, by turns.
+    // Letters 9 and 13 apart, by turns.
     std::vector<Dab> dabs;
     std::vector<Letter> letters;
     int x = 2;
@@ -830,19 +868,30 @@ TEST(in_a_line_that_is_not_monospaced_a_zero_stays_as_read) {
             dabs.push_back({x, std::string("bdfh").find(read[i]) == std::string::npos ? 8 : 4, x + 8, 16, 255});
         }
         letters.push_back({std::string(1, read[i]), 1, static_cast<float>(x + 4)});
-        x += 12 + 4 * static_cast<int>(i % 3);
+        x += i % 2 ? 13 : 9;
     }
     Ink ink = ink_with(x + 10, 22, dabs);
     ink.top = 4;
     ink.bottom = 16;
-    EXPECT_EQ(letters_as_text(proofread(letters, ink)), read);
+    EXPECT_EQ(proofread_as_text(letters, ink), read);
 }
 
-TEST(a_mark_read_where_there_is_no_ink_is_a_space) {
-    EXPECT_EQ(proofread_as_text("ab~cd", "sT.sT"), std::string("ab cd"));
-    // ...and nothing, at the end of a line or beside a space.
-    EXPECT_EQ(proofread_as_text("ab'", "sT."), std::string("ab"));
-    EXPECT_EQ(proofread_as_text("ab ~cd", "sT..sT"), std::string("ab cd"));
+TEST(a_mark_with_no_ink_was_made_up_if_the_recogniser_was_not_sure_of_it) {
+    Typed line = typed("ab.cd", "sT.sT");
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("ab.cd"));
+    line.letters[2].confidence = 0.5f;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("ab cd"));
+    // And so was an underscore, but where a line under the text may hold it.
+    line = typed("ab=cd", "sT.sT");
+    line.letters[2].confidence = 0.5f;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("ab cd"));
+    line.ink.rules.push_back({0, 17, line.ink.width, 19});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("ab_cd"));
+    // Nor does it take the next letter's: "wgg4j", as it was read off a screen.
+    Ink ink = ink_with(90, 36, {{3, 14, 19, 30, 255}, {22, 14, 35, 35, 255}, {40, 14, 52, 35, 255}, {57, 9, 69, 30, 255}, {75, 7, 86, 35, 255}});
+    ink.top = 7;
+    ink.bottom = 35;
+    EXPECT_EQ(proofread_as_text({{"w", 1, 12.2f}, {"g", 1, 31.4f}, {".", 0.5f, 44.2f}, {"g", 1, 50.6f}, {"4", 1, 69.8f}, {"j", 1, 82.6f}}, ink), std::string("wgg4j"));
 }
 
 TEST(a_faint_mark_is_still_a_mark) {
@@ -868,7 +917,7 @@ TEST(in_a_monospaced_line_a_small_stroke_slanting_down_from_the_left_is_a_backti
     EXPECT_EQ(proofread_as_text("abcdefgh 'ab", "sTsTsTsT.`sT"), std::string("abcdefgh `ab"));
     Typed accent = typed("abcdefgh 'ab", "sTsTsTsT.`sT");
     accent.letters[9].text = "\xc2\xb4";
-    EXPECT_EQ(letters_as_text(proofread(accent.letters, accent.ink)), std::string("abcdefgh `ab"));
+    EXPECT_EQ(proofread_as_text(accent.letters, accent.ink), std::string("abcdefgh `ab"));
     // An upright one is the apostrophe it was read as.
     EXPECT_EQ(proofread_as_text("abcdefgh 'ab", "sTsTsTsT.'sT"), std::string("abcdefgh 'ab"));
 }
@@ -882,12 +931,15 @@ TEST(a_backtick_that_was_not_read_at_all_is_one_all_the_same) {
 
 TEST(in_a_monospaced_line_a_stroke_under_several_cells_is_as_many_underscores) {
     // Underscores side by side run into one stroke, which is read as one
-    // underscore, or as a comma and one, or not at all.
+    // underscore, or not at all.
     EXPECT_EQ(proofread_as_text("abcdefghij x=_y", "sTsTsTsTss.s__s"), std::string("abcdefghij x__y"));
-    EXPECT_EQ(proofread_as_text("abcdefghij x,_=y", "sTsTsTsTss.s___s"), std::string("abcdefghij x___y"));
     EXPECT_EQ(proofread_as_text("abcdefghij x___y", "sTsTsTsTss.s___s"), std::string("abcdefghij x___y"));
     // One is one.
     EXPECT_EQ(proofread_as_text("abcdefghij x=y", "sTsTsTsTss.s_s"), std::string("abcdefghij x_y"));
+    // The letter that one touches is no part of it.
+    Typed line = typed("abcdefghij x=y", "sTsTsTsTss.s_s");
+    draw(line.ink, {{136, 16, 145, 17, 255}});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("abcdefghij x_y"));
     // In a font whose underscores do not touch, each is a stroke of its own,
     // and the one in the middle here was not read.
     EXPECT_EQ(proofread_as_text("abcdefghij x=_=y", "sTsTsTsTss.snnns"), std::string("abcdefghij x___y"));
@@ -898,17 +950,294 @@ TEST(a_stroke_that_goes_on_under_the_letters_is_an_underline_not_underscores) {
     EXPECT_EQ(proofread_as_text("abcdefghij ab cd", "sTsTsTsTss.uu_uu"), std::string("abcdefghij ab cd"));
 }
 
+TEST(ink_that_was_not_read_is_no_mark_in_a_letters_own_cell_nor_far_from_any) {
+    // A dot in the next cell is one, and in the cell of the j a bit of that.
+    auto dot_at = [](int x) {
+        Typed line = typed("abcdefghij____", "sTsTsTsTss....");
+        draw(line.ink, {{x, 14, x + 2, 16, 255}});
+        return proofread_as_text(line.letters, line.ink);
+    };
+    EXPECT_EQ(dot_at(125), std::string("abcdefghij."));
+    EXPECT_EQ(dot_at(120), std::string("abcdefghij"));
+    EXPECT_EQ(dot_at(161), std::string("abcdefghij"));
+}
+
+TEST(letters_that_touch_keep_their_heights_to_themselves) {
+    // "ls" in one blob, which is as tall as the l.
+    Typed line = typed("abcdefghls", "sTsTsTsTTs");
+    draw(line.ink, {{98, 4, 118, 16, 255}});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("abcdefghls"));
+}
+
 TEST(in_a_monospaced_line_letters_a_cell_apart_have_a_space_between_them) {
     // Nothing was read in the ninth cell, which is empty.
     EXPECT_EQ(proofread_as_text("abcdefgh_ij", "sTsTsTsT.ss"), std::string("abcdefgh ij"));
-    // Letters in cells side by side have none.
-    EXPECT_EQ(proofread_as_text("abcdefghij", "sTsTsTsTss"), std::string("abcdefghij"));
+    // Letters in cells side by side have none, though one was read.
+    Typed line = typed("abcdefghij", "sTsTsTsTss");
+    line.letters.insert(line.letters.begin() + 4, {" ", 1, 48});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("abcdefghij"));
+}
+
+TEST(an_O_is_told_from_a_zero_by_the_zeros_of_other_lines_in_the_font) {
+    // "O2", with no zero on its line to go by.
+    Typed line = typed("abcdefgh02", "sTsTsTsTOT"), marked = typed("abcdefgh10", "sTsTsTsTT0");
+    Fonts fonts;
+    bool in_doubt;
+    EXPECT_EQ(letters_as_text(proofread(line.letters, line.ink, fonts, in_doubt)), std::string("abcdefgh02"));
+    EXPECT_EQ(in_doubt, true);
+    // A line in a wider font says nothing of this one.
+    fonts.marked.push_back(15);
+    EXPECT_EQ(letters_as_text(proofread(line.letters, line.ink, fonts, in_doubt)), std::string("abcdefgh02"));
+    proofread(marked.letters, marked.ink, fonts, in_doubt);
+    EXPECT_EQ(in_doubt, false);
+    EXPECT_EQ(letters_as_text(proofread(line.letters, line.ink, fonts, in_doubt)), std::string("abcdefghO2"));
+    EXPECT_EQ(in_doubt, false);
+}
+
+TEST(in_a_monospaced_line_a_1_that_may_well_have_been_an_l_is_one) {
+    // Where an l stands on a slab, "pull" was read "pul1".
+    Typed line = typed("fetch pul1 45152", "TsTsT.ssTT.TTTTT");
+    line.letters[9].other = "l";
+    line.letters[9].other_confidence = 0.4f;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("fetch pull 45152"));
+    line.letters[9].other_confidence = 0.01f;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("fetch pul1 45152"));
+}
+
+TEST(in_a_monospaced_line_an_l_may_have_a_foot_to_the_right_only) {
+    Typed line = typed("abcdef 1111", "sTsTsT.1l1l");
+    line.letters[7].other = "l";
+    line.letters[7].other_confidence = 0.4f;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("abcdef 1l1l"));
+    // One with a foot on either side is a 1 there, if the recogniser thought
+    // of that.
+    line = typed("abcdef llll", "sTsTsT.1l1l");
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("abcdef llll"));
+    line.letters[7].other = "1";
+    line.letters[7].other_confidence = 0.01f;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("abcdef 1lll"));
+}
+
+// What is made of `signs`, read on one stroke across so many cells of a line.
+std::string on_a_stroke(const std::vector<std::string>& signs, size_t cells) {
+    Typed line = typed("abcdef" + std::string(cells, '_') + "ghij", "sTsTsT" + std::string(cells, '-') + "sTTT");
+    const float each = 12 * static_cast<float>(cells) / static_cast<float>(signs.size());
+    for (size_t k = signs.size(); k-- > 0;) line.letters.insert(line.letters.begin() + 6, {signs[k], 1, 72 + (static_cast<float>(k) + 0.5f) * each});
+    const std::string text = proofread_as_text(line.letters, line.ink);
+    return text.substr(6, text.size() - 10);
+}
+
+TEST(a_sign_across_a_few_cells_is_what_was_typed_in_them) {
+    // Fonts for code draw "->" as one long arrow, and "!=" as one struck out
+    // equals sign, and that is what they are read as.
+    EXPECT_EQ(on_a_stroke({"→"}, 2), std::string("->"));
+    EXPECT_EQ(on_a_stroke({"→"}, 3), std::string("-->"));
+    EXPECT_EQ(on_a_stroke({"←"}, 3), std::string("<--"));
+    EXPECT_EQ(on_a_stroke({"≠"}, 2), std::string("!="));
+    EXPECT_EQ(on_a_stroke({"≠"}, 3), std::string("!=="));
+    EXPECT_EQ(on_a_stroke({"="}, 3), std::string("==="));
+    // Read as more than there is.
+    EXPECT_EQ(on_a_stroke({"=", "≡"}, 3), std::string("==="));
+    // An arrow in one cell is an arrow.
+    EXPECT_EQ(on_a_stroke({"→"}, 1), std::string("→"));
+}
+
+// A line in a proportional font: `drawn` is what is there, and `read` what was
+// read, letter for letter, '^' for one that was not. Letters are solid boxes 2
+// apart, about as wide as in such a font. The capitals are on rows 10 to 30,
+// and b, d, h, k and l stand 2 higher. '!' is one on its head.
+Typed set_in(const std::string& read, const std::string& drawn) {
+    std::vector<Dab> dabs;
+    std::vector<Letter> letters;
+    int x = 4;
+    for (size_t i = 0; i < drawn.size(); i++) {
+        auto in = [&](const char* set) { return std::string(set).find(drawn[i]) != std::string::npos; };
+        const int width = in("mwMW") ? 20 : in("Iil1.,'!") ? 3 : in("/ft") ? 8 : in(" ") ? 9 : 13;
+        const int top = in("acegmnopqrsuvwxyz!") ? 15 : in("bdhkl") ? 8 : in(".,") ? 27 : in("_") ? 32 : 10;
+        const int bottom = in("gpqy,!") ? 35 : in("'") ? 17 : in("_") ? 34 : 30;
+        if (drawn[i] != ' ') dabs.push_back({x, top, x + width, bottom, 255});
+        if (read[i] != '^') letters.push_back({std::string(1, read[i]), 1, static_cast<float>(x) + static_cast<float>(width) / 2});
+        // (Underscores side by side run into one.)
+        x += width + (drawn.substr(i, 2) == "__" ? 0 : 2);
+    }
+    Typed line{ink_with(x + 4, 42, dabs), letters};
+    line.ink.top = 8;
+    line.ink.bottom = 35;
+    return line;
+}
+
+std::string set_in_as_text(const std::string& read, const std::string& drawn) {
+    Typed line = set_in(read, drawn);
+    return proofread_as_text(line.letters, line.ink);
+}
+
+TEST(letters_and_ink_are_paired_in_order_however_far_off_a_letter_was_put) {
+    // The first few are each put nearer to the next one's ink.
+    Typed line = set_in("libS/share", "libs/share");
+    for (size_t i = 0; i < 5; i++) line.letters[i].middle += 8;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("libs/share"));
+}
+
+TEST(ink_as_tall_as_a_letter_was_hardly_passed_over) {
+    // "pull/46" as it was read off a screen: the second l is put on the slash,
+    // and the slash where it touches the 4.
+    Ink ink = ink_with(80, 36, {{6, 12, 18, 31, 255}, {21, 12, 32, 26, 255}, {35, 7, 38, 26, 255}, {41, 7, 43, 26, 255}, {45, 7, 52, 26, 255}, {53, 8, 66, 26, 255}, {68, 8, 80, 26, 255}});
+    ink.top = 7;
+    ink.bottom = 31;
+    EXPECT_EQ(proofread_as_text({{"p", 1, 13.5f}, {"u", 1, 26.3f}, {"l", 1, 32.7f}, {"l", 1, 48.6f}, {"/", 1, 58.2f}, {"4", 1, 64.5f}, {"6", 1, 77.3f}}, ink), std::string("pull/46"));
+    // Between an l and a dot, what was read is the l.
+    Typed line = set_in("bal^bd", "bal.bd");
+    line.letters[2].middle += 3;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("bal.bd"));
+}
+
+TEST(a_letter_in_two_parts_is_one) {
+    // A "u" whose thin middle is too faint to be ink.
+    Typed line = set_in("sun", "sun");
+    draw(line.ink, {{25, 15, 26, 30, 100}});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("sun"));
+}
+
+TEST(in_a_proportional_line_a_letter_is_a_capital_if_the_recogniser_thought_of_one) {
+    Typed line = set_in("Dear sir", "Dear Sir");
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("Dear sir"));
+    line.letters[5].other = "S";
+    line.letters[5].other_confidence = 0.01f;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("Dear Sir"));
+}
+
+TEST(in_a_proportional_line_an_l_stands_higher_than_an_I) {
+    EXPECT_EQ(set_in_as_text("WIrLayershell", "WlrLayershell"), std::string("WlrLayershell"));
+    EXPECT_EQ(set_in_as_text("RapidAl", "RapidAI"), std::string("RapidAI"));
+}
+
+TEST(in_a_proportional_line_an_l_may_have_a_tail_that_an_I_has_not) {
+    // Both as tall, and the second with a foot to the right of its stem.
+    auto tailed = [](const std::string& read) {
+        Typed line = set_in(read, "HmnaII");
+        draw(line.ink, {{79, 28, 82, 30, 255}});
+        return line;
+    };
+    Typed line = tailed("HmnaII");
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("HmnaIl"));
+    // One with no tail beside it is an I, if the recogniser thought of that.
+    line = tailed("Hmnall");
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("Hmnall"));
+    line.letters[4].other = "I";
+    line.letters[4].other_confidence = 0.01f;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("HmnaIl"));
+    // Two that touch are not one letter with a tail.
+    line = set_in("HmnaTI", "HmnaTI");
+    draw(line.ink, {{84, 10, 92, 12, 255}, {85, 28, 92, 30, 255}});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("HmnaTI"));
+}
+
+TEST(ink_beside_a_mark_that_was_put_elsewhere_is_that_marks) {
+    // "tps://docs", as it was read off a screen: the second slash is where the
+    // "d" is.
+    Ink ink = ink_with(96, 36, {{7, 12, 12, 24, 255}, {13, 14, 22, 28, 255}, {24, 14, 31, 24, 255}, {34, 15, 36, 24, 255}, {38, 11, 43, 26, 255}, {45, 10, 50, 26, 255}, {53, 11, 61, 24, 255}, {63, 14, 72, 24, 255}, {74, 14, 82, 24, 255}, {84, 14, 91, 24, 255}});
+    ink.top = 10;
+    ink.bottom = 28;
+    EXPECT_EQ(proofread_as_text({{"t", 1, 11.6f}, {"p", 1, 17.6f}, {"s", 1, 23.6f}, {":", 1, 29.7f}, {"/", 1, 38.7f}, {"/", 1, 53.8f}, {"d", 1, 59.8f}, {"o", 1, 65.8f}, {"c", 1, 77.9f}, {"s", 1, 83.9f}}, ink), std::string("tps://docs"));
+}
+
+TEST(letters_that_share_ink_are_as_wide_as_it_is) {
+    // The dot was put where the "c" is, which is no wider than a letter.
+    Typed line = set_in("shell.cpp", "shell.cpp");
+    line.letters[5].middle += 16;
+    line.letters[6].middle += 9;
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("shell.cpp"));
+}
+
+TEST(a_mark_that_was_not_read_is_put_back) {
+    EXPECT_EQ(set_in_as_text("^./src", "../src"), std::string("../src"));
+    EXPECT_EQ(set_in_as_text("main^rs", "main.rs"), std::string("main.rs"));
+    EXPECT_EQ(set_in_as_text("a^b", "a_b"), std::string("a_b"));
+    EXPECT_EQ(set_in_as_text("^Hola", "!Hola"), std::string("¡Hola"));
+}
+
+TEST(an_l_is_never_a_dot) {
+    EXPECT_EQ(set_in_as_text("balbd", "ba.bd"), std::string("balbd"));
+}
+
+TEST(a_bit_of_a_thin_slash_is_no_dot) {
+    // The slash of "ab/cd" in two bits, and fainter between them.
+    Typed line = set_in("ab/cd", "ab/cd");
+    draw(line.ink, {{34, 10, 42, 30, 0}, {39, 10, 42, 24, 255}, {36, 24, 40, 27, 100}, {34, 27, 37, 30, 255}});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("ab/cd"));
+}
+
+TEST(two_letters_of_a_kind_read_as_one_are_two) {
+    EXPECT_EQ(set_in_as_text("Wil^iam", "William"), std::string("William"));
+    // But two strokes are one double quote, and the halves of a W one W.
+    EXPECT_EQ(set_in_as_text("\"^ab", "''ab"), std::string("\"ab"));
+    Typed line = set_in("Wide", "Wide");
+    draw(line.ink, {{13, 10, 15, 30, 0}});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("Wide"));
+}
+
+TEST(a_stroke_under_a_proportional_line_is_as_many_underscores_as_it_is_long) {
+    EXPECT_EQ(set_in_as_text("_^init", "__init"), std::string("__init"));
+    EXPECT_EQ(set_in_as_text("bl_config", "bl_config"), std::string("bl_config"));
+}
+
+TEST(an_underscore_lost_in_an_underline_is_found) {
+    // It lies on the line under the text, and only its width and a notion of
+    // the recogniser's tell it from a space.
+    auto underlined = [](const std::string& drawn) {
+        Typed line = set_in("bl config", drawn);
+        draw(line.ink, {{0, 32, line.ink.width, 34, 64}});
+        line.ink.rules.push_back({0, 32, line.ink.width, 34});
+        line.letters[2].other = "_";
+        line.letters[2].other_confidence = 0.04f;
+        return line;
+    };
+    Typed line = underlined("bl_config");
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("bl_config"));
+    line = underlined("bl config");
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("bl config"));
+    // It is between letters.
+    line = underlined("bl_config");
+    line.letters[1].text = ")";
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("b) config"));
+    line = underlined("bl config");
+    // And a ">" over a line looks like a "≥".
+    line.letters[0].text = "b";
+    line.letters[1].text = "≥";
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("b> config"));
+}
+
+TEST(in_a_proportional_line_a_space_that_was_passed_over_is_put_back_beside_a_mark) {
+    EXPECT_EQ(set_in_as_text("Two,^words", "Two, words"), std::string("Two, words"));
+    // Between letters only what is far apart, as a label is from its title: in
+    // small type a letter may be paired with the ink beside its own.
+    EXPECT_EQ(set_in_as_text("Two^words", "Two words"), std::string("Twowords"));
+    EXPECT_EQ(set_in_as_text("Two^^words", "Two  words"), std::string("Two words"));
+    // And there is none in "://".
+    EXPECT_EQ(set_in_as_text("ws:^//a", "ws, //a"), std::string("ws://a"));
+}
+
+TEST(in_a_proportional_line_a_space_that_was_read_is_one) {
+    Typed line = set_in("words", "words");
+    line.letters.insert(line.letters.begin() + 2, {" ", 1, 38});
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("wo rds"));
+}
+
+TEST(a_label_is_measured_by_its_own_letters) {
+    // "Bad macOS", the label in smaller ones and on a ground of its own.
+    Ink ink = ink_with(130, 42, {{4, 10, 17, 30, 255}, {19, 15, 32, 30, 255}, {34, 8, 47, 30, 255}, {70, 21, 82, 30, 255}, {84, 21, 91, 30, 255},
+        {93, 21, 100, 30, 255}, {102, 18, 112, 30, 255}, {114, 18, 122, 30, 255}});
+    ink.top = 8;
+    ink.bottom = 30;
+    ink.seams = {62, 126};
+    const std::vector<Letter> letters = {{"B", 1, 10}, {"a", 1, 25}, {"d", 1, 40}, {" ", 1, 58}, {"m", 1, 76}, {"a", 1, 87}, {"c", 1, 96}, {"O", 1, 107}, {"S", 1, 118}};
+    EXPECT_EQ(proofread_as_text(letters, ink), std::string("Bad macOS"));
 }
 
 TEST(a_line_with_no_legible_ink_stays_as_read) {
     Typed line = typed("abs0", "sTTO");
     line.ink.legible = false;
-    EXPECT_EQ(letters_as_text(proofread(line.letters, line.ink)), std::string("abs0"));
+    EXPECT_EQ(proofread_as_text(line.letters, line.ink), std::string("abs0"));
 }
 
 // ---- Queue
@@ -1038,10 +1367,15 @@ std::string boxes_as_text(const std::vector<Box>& boxes) {
 }
 
 TEST(boxes_that_nearly_touch_on_a_row_are_one) {
-    // 20 tall and 6 apart: one line, read in two.
-    EXPECT_EQ(boxes_as_text(join_boxes({{10, 10, 60, 30, 0.9f}, {66, 11, 120, 31, 0.8f}})), std::string("10,10-120,31 "));
+    // 20 tall and 6 apart: one line, read in two. (Each box is grown sideways
+    // by 0.35 of its height.)
+    EXPECT_EQ(boxes_as_text(join_boxes({{10, 10, 60, 30, 0.9f}, {66, 11, 120, 31, 0.8f}})), std::string("2.65,10-127.35,31 "));
     // Three in a row, given out of order.
-    EXPECT_EQ(boxes_as_text(join_boxes({{130, 10, 160, 30, 0.9f}, {10, 10, 60, 30, 0.9f}, {64, 10, 126, 30, 0.9f}})), std::string("10,10-160,30 "));
+    EXPECT_EQ(boxes_as_text(join_boxes({{130, 10, 160, 30, 0.9f}, {10, 10, 60, 30, 0.9f}, {64, 10, 126, 30, 0.9f}})), std::string("3,10-167,30 "));
+}
+
+TEST(a_box_is_grown_for_the_marks_at_its_ends_but_no_further_than_half_way_to_the_next) {
+    EXPECT_EQ(boxes_as_text(join_boxes({{10, 10, 60, 30, 0.9f}, {72, 10, 120, 30, 0.9f}})), std::string("3,10-66,30 66,10-127,30 "));
 }
 
 TEST(boxes_apart_or_on_other_rows_stay_as_they_are) {
@@ -1081,6 +1415,17 @@ TEST(glyphs_are_the_likeliest_class_of_each_run) {
     EXPECT_EQ(glyphs[2].first, 4);
     EXPECT_EQ(glyphs[2].last, 5);
     EXPECT_NEAR(glyphs[2].confidence, 0.95, 1e-6);
+}
+
+TEST(a_glyph_comes_with_what_it_would_have_been_otherwise) {
+    // Classes: 0 blank, 1 "a", 2 "b", 3 "c". Where it is surest of the a, c is
+    // next, however likely b is on the step before; the blank does not count.
+    const float output[] = {0.1f, 0.5f, 0.4f, 0.0f, 0.15f, 0.7f, 0.05f, 0.1f};
+    auto glyphs = read_glyphs(output, 2, 4);
+    EXPECT_EQ(glyphs.size(), 1u);
+    if (glyphs.size() != 1) return;
+    EXPECT_EQ(glyphs[0].other, 3);
+    EXPECT_NEAR(glyphs[0].other_confidence, 0.1, 1e-6);
 }
 
 TEST(glyphs_of_nothing_but_blanks_are_none) {
