@@ -12,7 +12,8 @@
 // again, and a pattern then says which of them. Ctrl+R has the screen read
 // again, the pattern kept. wl-find --query or --type types a pattern in, or
 // sets the type, and Enter is pressed for you once the screen is read, unless
-// you change it first. Ctrl+H shows and hides a cheat sheet of the patterns.
+// you change it first. Ctrl+H shows and hides a cheat sheet of these keys and
+// of the patterns.
 // wl-find --all-outputs searches every output, with the bar on the focused one.
 // The @…@ colours, font and tools come from package.nix.
 import QtQuick
@@ -540,6 +541,17 @@ ShellRoot {
 
                 Repeater {
                     model: [
+                        { title: "Keys", rows: [
+                            ["Enter", "click the match"],
+                            ["Ctrl+Enter", "right click the match"],
+                            ["Ctrl+Y", "copy the match"],
+                            ["Ctrl+O", "open the match"],
+                            ["Ctrl+T", "all URLs, then all paths"],
+                            ["Tab Shift+Tab", "pick next, previous"],
+                            ["Ctrl+R", "read the screen again"],
+                            ["Ctrl+H", "show or hide this"],
+                            ["Esc", "close"]
+                        ] },
                         { title: "One character", rows: [
                             [".", "any"],
                             ["\\d \\D", "digit, not a digit"],
@@ -577,15 +589,6 @@ ShellRoot {
                         { title: "Modes", rows: [
                             ["\\c \\C", "ignore case, match case"],
                             ["\\V", "the rest is literal"]
-                        ] },
-                        { title: "Keys", rows: [
-                            ["Enter", "click the match"],
-                            ["Ctrl+Enter", "right click the match"],
-                            ["Ctrl+Y", "copy the match"],
-                            ["Ctrl+O", "open the match"],
-                            ["Tab Shift+Tab", "pick the next, the last"],
-                            ["Ctrl+T", "find URLs, paths, any"],
-                            ["Ctrl+R", "read the screen again"]
                         ] }
                     ]
 

@@ -23,7 +23,7 @@ Ctrl+R reads the screen again, and keeps what you typed: for when it changed
 after the bar came up, as a page that was still loading.
 
 Esc, a click elsewhere, or Enter on an empty bar closes it. Ctrl+H shows or
-hides a cheat sheet of the patterns.
+hides a cheat sheet of these keys and of the patterns.
 
 It works on Hyprland, sway, niri and COSMIC, and on other compositors with
 the same Wayland protocols (see [Requirements](#requirements)).
